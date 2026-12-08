@@ -1,0 +1,256 @@
+"""
+Author: Nevo Tamir & other contributers in the future
+Date:   08/12/2026
+
+Description:
+    Bitwise context-mixing codec (a small, pure-Python relative of lpaq).
+
+    How it works, per bit of every byte:
+      1. Each *context* (for example "the previous 2 bytes") selects a slot in its
+         own table. The slot holds an adaptive probability that the next bit is 1.
+      2. A *mixer* combines all those probabilities in the logistic domain with
+         learned weights (one weight set per partial-byte state).
+      3. The binary arithmetic coder codes the bit with the mixed probability.
+      4. Every table slot and every mixer weight is updated with the real bit.
+    The decoder runs the identical model, so it sees identical probabilities.
+
+    A context is a list of *atoms*; the atom values are hashed together:
+      (ORDER, k)  the previous k bytes
+      (BYTE, d)   the single byte d positions back (d=512: pixel above in a
+                  512-wide image; d=2: same lane of the previous 16-bit word)
+      (POS, m)    the position modulo m (which byte of a record we are in)
+      (WORD, 0)   hash of the letters of the current word (text)
+      (GRAD, w)   clamp(W + N - NW) for an image of width w (gradient predictor)
+      (AVG, w)    (W + N) // 2 for an image of width w
+    The analyzer chooses the context list per file; the list is stored in the
+    header, so the decoder builds the same model.
+"""
+
+# ---- Imports ---- #
+
+from bitio import read_varint, write_varint
+from codec_base import Codec
+from rangecoder import BinaryDecoder, BinaryEncoder
+
+
+# ---- Constants ---- #
+
+# Context atom kinds (stored in the header, so never renumber them).
+ORDER, BYTE, POS, WORD, GRAD, AVG = range(6)
+ATOM_NAMES = ("ORDER", "BYTE", "POS", "WORD", "GRAD", "AVG")
+
+# Interpolation points of squash(d) = 4096 / (1 + e^(-d/256)), as in lpaq1.
+# Integer only, so encoder and decoder agree on every platform.
+SQUASH_POINTS = (1, 2, 3, 6, 10, 16, 27, 45, 73, 120, 194, 310, 488, 747, 1101,
+                 1546, 2047, 2549, 2994, 3348, 3607, 3785, 3901, 3975, 4022,
+                 4050, 4068, 4079, 4085, 4089, 4092, 4093, 4094)
+
+# Adaptive learning rate for the table counters: the n-th update moves the
+# probability by 1/(n + 1.5) of the error, so new contexts learn fast.
+RATE = [int(65536 / (n + 1.5)) for n in range(64)]
+
+MASK64 = (1 << 64) - 1
+HASH_MUL = 0x9E3779B97F4A7C15
+
+_TABLE_CACHE = []  # [stretch, squash] once built
+
+
+# ---- Classes ---- #
+
+class ContextMixCodec(Codec):
+    codec_id = 1
+
+    def __init__(self, contexts, table_bits=22, limit=30, lr=6):
+        # contexts: list of contexts, each a list of (kind, arg) atoms
+        self.contexts = [tuple(tuple(a) for a in c) for c in contexts]
+        self.table_bits = table_bits
+        self.limit = limit  # max counter count (caps adaptation slowness)
+        self.lr = lr        # mixer learning rate
+
+    # ---- header ------------------------------------------------------------
+    def write_params(self, out):
+        write_varint(out, self.table_bits)
+        write_varint(out, self.limit)
+        write_varint(out, self.lr)
+        write_varint(out, len(self.contexts))
+        for ctx in self.contexts:
+            write_varint(out, len(ctx))
+            for kind, arg in ctx:
+                write_varint(out, kind)
+                write_varint(out, arg)
+
+    @classmethod
+    def read_params(cls, buf, pos):
+        table_bits, pos = read_varint(buf, pos)
+        limit, pos = read_varint(buf, pos)
+        lr, pos = read_varint(buf, pos)
+        nctx, pos = read_varint(buf, pos)
+        contexts = []
+        for _ in range(nctx):
+            natoms, pos = read_varint(buf, pos)
+            ctx = []
+            for _ in range(natoms):
+                kind, pos = read_varint(buf, pos)
+                arg, pos = read_varint(buf, pos)
+                ctx.append((kind, arg))
+            contexts.append(ctx)
+        return cls(contexts, table_bits, limit, lr), pos
+
+    def describe(self):
+        return " ".join(
+            "+".join("%s%d" % (ATOM_NAMES[k], a) for k, a in c) or "ORDER0"
+            for c in self.contexts)
+
+    # ---- coding ------------------------------------------------------------
+    def encode(self, data):
+        enc = BinaryEncoder()
+        self._run(bytearray(data), len(data), enc, None)
+        return enc.finish()
+
+    def decode(self, payload, n):
+        dec = BinaryDecoder(payload)
+        hist = bytearray(n)
+        self._run(hist, n, None, dec)
+        return bytes(hist)
+
+    def _context_hashes(self, hist, i, word):
+        """One 64-bit hash per context for the byte at position i."""
+        hs = []
+        for ci, ctx in enumerate(self.contexts):
+            h = (ci + 1) * 0x2545F4914F6CDD1D
+            for kind, arg in ctx:
+                if kind == ORDER:
+                    lo = i - arg
+                    if lo < 0:
+                        lo = 0
+                    v = int.from_bytes(hist[lo:i], "little") + (1 << (8 * (i - lo)))
+                elif kind == BYTE:
+                    v = hist[i - arg] if i >= arg else 256
+                elif kind == POS:
+                    v = i % arg
+                elif kind == WORD:
+                    v = word
+                elif kind == GRAD or kind == AVG:
+                    w_ = hist[i - 1] if i >= 1 else 0
+                    n_ = hist[i - arg] if i >= arg else w_
+                    if kind == AVG:
+                        v = (w_ + n_) >> 1
+                    else:
+                        nw = hist[i - arg - 1] if i > arg else n_
+                        v = w_ + n_ - nw
+                        v = 0 if v < 0 else (255 if v > 255 else v)
+                else:
+                    raise ValueError("unknown context atom %d" % kind)
+                h = ((h ^ v) * HASH_MUL + kind) & MASK64
+            hs.append((h >> 20) ^ (h >> 41))
+        return hs
+
+    def _run(self, hist, n, enc, dec):
+        nc = len(self.contexts)
+        mask = (1 << self.table_bits) - 1
+        limit = self.limit
+        lr = self.lr
+        tables = [[2048 << 10] * (mask + 1) for _ in range(nc)]
+        weights = [[(1 << 16) * 3 // 10] * nc for _ in range(256)]
+        stretch, squash = logistic_tables()
+        rate = RATE
+        krange = range(nc)
+        idxs = [0] * nc
+        sts = [0] * nc
+        word = 0
+        has_word = any(k == WORD for c in self.contexts for k, _ in c)
+        encoding = enc is not None
+        if encoding:
+            encode_bit = enc.encode
+        else:
+            decode_bit = dec.decode
+
+        for i in range(n):
+            hs = self._context_hashes(hist, i, word)
+            c0 = 1
+            byte = hist[i] if encoding else 0
+            for j in range(7, -1, -1):
+                ws = weights[c0]
+                cmul = c0 * 0x9E3779B1
+                dot = 0
+                for k in krange:
+                    idx = (hs[k] + cmul) & mask
+                    idxs[k] = idx
+                    st = stretch[tables[k][idx] >> 10]
+                    sts[k] = st
+                    dot += ws[k] * st
+                dot >>= 16
+                if dot > 2047:
+                    dot = 2047
+                elif dot < -2047:
+                    dot = -2047
+                pr = squash[dot + 2048]
+                if encoding:
+                    bit = (byte >> j) & 1
+                    encode_bit(bit, pr)
+                else:
+                    bit = decode_bit(pr)
+                # learn
+                err = ((bit << 12) - pr) * lr
+                target = 65535 if bit else 0
+                for k in krange:
+                    ws[k] += (sts[k] * err) >> 14
+                    t = tables[k]
+                    idx = idxs[k]
+                    v = t[idx]
+                    cnt = v & 63
+                    p = v >> 6
+                    p += ((target - p) * rate[cnt]) >> 16
+                    if cnt < limit:
+                        cnt += 1
+                    t[idx] = (p << 6) | cnt
+                c0 = (c0 << 1) | bit
+            byte = c0 & 0xFF
+            if not encoding:
+                hist[i] = byte
+            if has_word:
+                if 65 <= byte <= 90:
+                    byte += 32
+                if 97 <= byte <= 122:
+                    word = (word * 263 + byte) & 0xFFFFFFFF
+                else:
+                    word = 0
+
+
+# ---- Functions ---- #
+
+def squash_int(d):
+    """4096 / (1 + e^(-d/256)) for d in [-2047, 2047], piecewise linear."""
+    if d > 2047:
+        return 4095
+    if d < -2047:
+        return 1
+    w = d & 127
+    i = (d >> 7) + 16
+    return (SQUASH_POINTS[i] * (128 - w) + SQUASH_POINTS[i + 1] * w + 64) >> 7
+
+
+def build_squash_table():
+    """SQUASH[d + 2048] for d in [-2048, 2047], clamped to [1, 4095]."""
+    return [max(1, min(4095, squash_int(d))) for d in range(-2048, 2048)]
+
+
+def build_stretch_table():
+    """STRETCH[p] = ln(p / (1 - p)) * 256 for 12-bit p (inverse of squash)."""
+    table = [0] * 4096
+    pi = 0
+    for x in range(-2047, 2048):
+        v = squash_int(x)
+        for i in range(pi, v + 1):
+            table[i] = x
+        pi = v + 1
+    for i in range(pi, 4096):
+        table[i] = 2047
+    return table
+
+
+def logistic_tables():
+    """Returns (stretch, squash), built once per process."""
+    if not _TABLE_CACHE:
+        _TABLE_CACHE.extend([build_stretch_table(), build_squash_table()])
+    return _TABLE_CACHE[0], _TABLE_CACHE[1]
