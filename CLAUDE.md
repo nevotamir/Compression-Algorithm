@@ -25,6 +25,9 @@ Goal: the smallest possible compressed output on the four course sample files.
 ## Open questions
 - Whether third-party libraries (numpy, zstandard, ...) or stdlib `lzma`/`zlib`/`bz2` are allowed is not stated. Until confirmed, keep `encode.py`/`decode.py` pure stdlib and do not rely on built-in compressors for the final submission.
 
+## Coding conventions
+- Follow [coding_conventions.md](coding_conventions.md): every `.py` file starts from the header template there (docstring with Author / Date / Description, then `Imports` / `Constants` / `Classes` / `Functions` banners).
+
 ## Dev setup
 - Python 3.12 managed by [uv](https://docs.astral.sh/uv/): `uv sync`, then `uv run python ...`.
 - Full requirements: course PDF `compression_project_guidelines.pdf` (not in repo).
