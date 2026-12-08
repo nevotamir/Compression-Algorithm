@@ -1,0 +1,30 @@
+# Compression Algorithm: project context
+
+Course bonus project for HUJI *Elements of Information Theory* (2026-27).
+Goal: the smallest possible compressed output on the four course sample files.
+
+## Task
+- Lossless compressor for arbitrary byte files, written in Python.
+- `src/encode.py` must define `encode(data: bytes) -> bytes`.
+- `src/decode.py` must define `decode(encoded: bytes) -> bytes`.
+- `decode(encode(x)) == x` for every input of length 0 to 2^20 bytes (1 MiB), including empty input.
+- The decoder runs in a fresh process and gets only the encoded bytes. No shared state, no side files.
+- Helper modules are allowed if `encode.py` / `decode.py` import them (they must ship in the zip).
+
+## Limits and scoring
+- Speed: encoding plus decoding a 66 KB file must take at most 5 s on a modern laptop.
+- Score: `len(encode(data))` in bytes on `Samp1.bin`..`Samp4.bin` (from the course Moodle). Smaller is better.
+- Sample files go in `data/` (git-ignored); they are not in the repo yet.
+
+## Submission
+- `project.zip` with `encode.py`, `decode.py` and `lengths.txt` at the top level (plus any helper modules).
+- `lengths.txt`: compressed lengths of Samp1..Samp4 as `a,b,c,d`, no spaces.
+- Groups of up to 3. AI tools are allowed, but the team must be able to explain the algorithm.
+- Deadline: **2026-12-21 23:59**, no extensions. Top teams present for 8-9 minutes.
+
+## Open questions
+- Whether third-party libraries (numpy, zstandard, ...) or stdlib `lzma`/`zlib`/`bz2` are allowed is not stated. Until confirmed, keep `encode.py`/`decode.py` pure stdlib and do not rely on built-in compressors for the final submission.
+
+## Dev setup
+- Python 3.12 managed by [uv](https://docs.astral.sh/uv/): `uv sync`, then `uv run python ...`.
+- Full requirements: course PDF `compression_project_guidelines.pdf` (not in repo).

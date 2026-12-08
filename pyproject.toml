@@ -1,0 +1,9 @@
+[project]
+name = "compression-algorithm"
+version = "0.1.0"
+description = "Lossless byte-file compressor for the HUJI Elements of Information Theory bonus project"
+requires-python = ">=3.12"
+dependencies = []
+
+[tool.uv]
+package = false
