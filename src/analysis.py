@@ -28,11 +28,10 @@ from operator import sub
 
 from cm_codec import ORDER, POS, ContextMixCodec
 from factory import Plan
-from presets import (image_plan2, jpeg_plan2, tree_text_plan, tree_tick_plan, tree_words_plan,
-                     words_plan)
-from tree_cm import PRIMER_FAST
+from presets import image_plan2, jpeg_plan2, tree_text_plan, tree_tick_plan, tree_words_plan
 from raw_codec import RawCodec
 from transforms import DeltaTransform, LaneSplitTransform
+from tree_cm import PRIMER_FAST
 
 
 # ---- Constants ---- #
@@ -43,6 +42,9 @@ PROBE_BYTES = 4096  # payload bytes used to compare candidate plans
 # table holds; building and freeing the full tables was half the probe time.
 # 2^18 slots per context ranks the sample plans the same as 2^22.
 PROBE_TABLE_BITS = 18
+
+# How much of the payload the statistics below look at.
+SAMPLE_BYTES = 16384
 
 # Bytes counted as text by _text_fraction: printable ASCII, tab/LF/CR and
 # bytes 0xC2..0xFF (UTF-8 lead bytes, Latin-1 letters).
@@ -57,21 +59,23 @@ _ENGLISH_WORDS = (b" the ", b" of ", b" and ", b" in ", b" is ", b" to ")
 # ---- Classes ---- #
 
 class Profile(object):
-    def __init__(self, n):
-        self.n = n
+    """What the analyzer found out about one input."""
+
+    def __init__(self, length):
+        self.length = length
         self.container = None   # "mat" or None
         self.header_len = 0     # bytes before the payload
-        self.kind = "binary"    # text | image8 | jpeg | words | binary
+        self.kind = "binary"    # text | image8 | jpeg | words | random | binary
         self.width = 0          # image width in bytes (image8)
         self.word_size = 0      # record size (words)
         self.period = 0         # clock period of big-endian 16-bit words (0: none)
         self.tiff = False       # payload is a TIFF file
         self.english = False    # text with common English words (use the primer)
-        self.notes = []
+        self.notes = []         # free-form findings, for logs
 
     def __repr__(self):
         return "Profile(%s)" % ", ".join(
-            "%s=%r" % kv for kv in sorted(vars(self).items()))
+            "%s=%r" % item for item in sorted(vars(self).items()))
 
 
 # ---- Functions ---- #
@@ -83,69 +87,68 @@ def _mat_payload_offset(data):
         return 0
     if data[126:128] != b"IM":  # little-endian marker
         return 0
-    mtype, msize = struct.unpack_from("<II", data, 128)
-    if mtype != 14:  # miMATRIX
+    matrix_type, matrix_size = struct.unpack_from("<II", data, 128)
+    if matrix_type != 14:  # miMATRIX
         return 0
+    # Walk the sub-elements of the matrix; the payload is the data of the last one.
     pos = 136
-    end = min(len(data), pos + msize)
-    last = 0
+    end = min(len(data), pos + matrix_size)
+    last_data = 0
     while pos + 8 <= end:
-        word, = struct.unpack_from("<I", data, pos)
-        if word >> 16:  # small data element: 4-byte tag, data packed inside
-            size = word >> 16
-            last = pos + 4
+        tag, = struct.unpack_from("<I", data, pos)
+        if tag >> 16:  # small data element: 4-byte tag, data packed inside
+            last_data = pos + 4
             pos += 8
         else:
             size, = struct.unpack_from("<I", data, pos + 4)
-            last = pos + 8
+            last_data = pos + 8
             pos += 8 + ((size + 7) & ~7)
-    return last if last < len(data) else 0
-
-
-def _entropy(counts, total):
-    h = 0.0
-    for c in counts:
-        if c:
-            p = c / total
-            h -= p * math.log2(p)
-    return h
+    return last_data if last_data < len(data) else 0
 
 
 def _byte_entropy(buf):
-    counts = [0] * 256
-    for b, c in Counter(buf).items():  # counted in C
-        counts[b] = c
-    return _entropy(counts, len(buf)) if buf else 0.0
+    """Order-0 entropy of ``buf`` in bits per byte."""
+    if not buf:
+        return 0.0
+    total = len(buf)
+    entropy = 0.0
+    # Sum in byte-value order, so the float result never depends on the order
+    # in which the bytes first appear.
+    for _, count in sorted(Counter(buf).items()):  # counted in C
+        p = count / total
+        entropy -= p * math.log2(p)
+    return entropy
 
 
 def _text_fraction(buf):
     if not buf:
         return 0.0
-    good = len(bytes(buf).translate(None, _NON_TEXT))  # drops non-text bytes in C
-    return good / len(buf)
+    text_count = len(bytes(buf).translate(None, _NON_TEXT))  # drops non-text bytes in C
+    return text_count / len(buf)
 
 
 def _tiff_info(buf):
-    """Parse a TIFF header. Returns dict of the tags we care about (may be
-    empty if the IFD is past the end, e.g. a truncated file)."""
+    """Parse a TIFF header. Returns {"ifd": offset, tag: value, ...} for the
+    tags found (only "ifd" if the directory is past the end, e.g. a
+    truncated file), or None if ``buf`` is not a TIFF file."""
     if len(buf) < 8 or buf[:4] not in (b"II*\x00", b"MM\x00*"):
         return None
-    e = "<" if buf[:2] == b"II" else ">"
-    ifd, = struct.unpack_from(e + "I", buf, 4)
-    info = {"ifd": ifd}
-    if ifd + 2 > len(buf):
+    endian = "<" if buf[:2] == b"II" else ">"
+    directory, = struct.unpack_from(endian + "I", buf, 4)
+    info = {"ifd": directory}
+    if directory + 2 > len(buf):
         return info
-    count, = struct.unpack_from(e + "H", buf, ifd)
-    for k in range(count):
-        p = ifd + 2 + 12 * k
-        if p + 12 > len(buf):
+    entry_count, = struct.unpack_from(endian + "H", buf, directory)
+    for k in range(entry_count):
+        pos = directory + 2 + 12 * k
+        if pos + 12 > len(buf):
             break
-        tag, typ, cnt = struct.unpack_from(e + "HHI", buf, p)
-        if typ == 3:
-            val, = struct.unpack_from(e + "H", buf, p + 8)
+        tag, field_type, _ = struct.unpack_from(endian + "HHI", buf, pos)
+        if field_type == 3:  # SHORT
+            value, = struct.unpack_from(endian + "H", buf, pos + 8)
         else:
-            val, = struct.unpack_from(e + "I", buf, p + 8)
-        info[tag] = val
+            value, = struct.unpack_from(endian + "I", buf, pos + 8)
+        info[tag] = value
     return info
 
 
@@ -156,139 +159,145 @@ def _best_stride(buf):
     if len(sample) < 1024:
         return 1, 0.0, 0.0
     candidates = list(range(1, 17)) + list(range(32, min(4097, len(sample) // 2), 16))
-    best = None
-    d1 = None
-    for s in candidates:
-        a = sample[s:]
-        m = sum(map(abs, map(sub, a, sample))) / len(a)  # same sum, loop in C
-        if s == 1:
-            d1 = m
-        if best is None or m < best[1] - 1e-9:
-            best = (s, m)
-    return best[0], best[1], d1
+    best_stride = best_difference = None
+    difference_at_1 = None
+    for stride in candidates:
+        shifted = sample[stride:]
+        # mean |sample[i + stride] - sample[i]|, summed in C
+        difference = sum(map(abs, map(sub, shifted, sample))) / len(shifted)
+        if stride == 1:
+            difference_at_1 = difference
+        if best_stride is None or difference < best_difference - 1e-9:
+            best_stride, best_difference = stride, difference
+    return best_stride, best_difference, difference_at_1
 
 
 def analyze(data):
-    prof = Profile(len(data))
-    off = _mat_payload_offset(data)
-    if off:
-        prof.container = "mat"
-        prof.header_len = off
-    payload = data[prof.header_len:]
+    """Profile of ``data``: container, kind of payload and its parameters."""
+    profile = Profile(len(data))
+    offset = _mat_payload_offset(data)
+    if offset:
+        profile.container = "mat"
+        profile.header_len = offset
+    payload = data[profile.header_len:]
     if not payload:
-        return prof
+        return profile
 
     tiff = _tiff_info(payload)
     if tiff is not None:
-        prof.tiff = True
-        comp = tiff.get(259)
-        prof.notes.append("tiff compression=%s" % comp)
-        if comp in (6, 7):
-            prof.kind = "jpeg"
-            return prof
+        profile.tiff = True
+        compression = tiff.get(259)
+        profile.notes.append("tiff compression=%s" % compression)
+        if compression in (6, 7):  # JPEG
+            profile.kind = "jpeg"
+            return profile
+        # 256 = width, 258 = bits per sample, 277 = samples per pixel
         if 256 in tiff and tiff.get(258, 8) == 8 and tiff.get(277, 1) == 1:
-            prof.kind = "image8"
-            prof.width = tiff[256]
-            return prof
+            profile.kind = "image8"
+            profile.width = tiff[256]
+            return profile
         # IFD missing (truncated file): fall through to statistics
 
-    if _text_fraction(payload[:16384]) > 0.97:
-        prof.kind = "text"
-        sample = payload[:16384].lower()
-        prof.english = sum(sample.count(w) for w in _ENGLISH_WORDS) * 400 >= len(sample)
-        return prof
+    sample = payload[:SAMPLE_BYTES]
+    if _text_fraction(sample) > 0.97:
+        profile.kind = "text"
+        lowered = sample.lower()
+        profile.english = sum(lowered.count(w) for w in _ENGLISH_WORDS) * 400 >= len(lowered)
+        return profile
 
-    sample = payload[:16384]
     # fixed-size records: bytes at different offsets in the record look
     # very different (e.g. high byte of small 16-bit numbers is mostly 0)
-    for w in (2, 4):
-        lanes = [_byte_entropy(sample[k::w]) for k in range(w)]
-        if max(lanes) - min(lanes) > 2.0:
-            prof.kind = "words"
-            prof.word_size = w
-            prof.notes.append("lane entropies %s" % ["%.2f" % h for h in lanes])
-            if w == 2:
-                prof.period = _clock_period(sample)
-            return prof
+    for width in (2, 4):
+        lane_entropies = [_byte_entropy(sample[lane::width]) for lane in range(width)]
+        if max(lane_entropies) - min(lane_entropies) > 2.0:
+            profile.kind = "words"
+            profile.word_size = width
+            profile.notes.append("lane entropies %s" % ["%.2f" % h for h in lane_entropies])
+            if width == 2:
+                profile.period = _clock_period(sample)
+            return profile
 
-    stride, diff, diff1 = _best_stride(payload)
-    prof.notes.append("best stride %d (mad %.1f, at 1: %.1f)" % (stride, diff, diff1))
-    if stride >= 32 and diff1 < 40:
-        prof.kind = "image8"
-        prof.width = stride
-        return prof
+    stride, difference, difference_at_1 = _best_stride(payload)
+    profile.notes.append("best stride %d (mad %.1f, at 1: %.1f)"
+                         % (stride, difference, difference_at_1))
+    if stride >= 32 and difference_at_1 < 40:
+        profile.kind = "image8"
+        profile.width = stride
+        return profile
     if _byte_entropy(sample) > 7.9:
-        prof.kind = "jpeg" if payload.find(b"\xff\xd8") >= 0 else "random"
-    return prof
+        profile.kind = "jpeg" if payload.find(b"\xff\xd8") >= 0 else "random"
+    return profile
 
 
 def _clock_period(sample):
     """Period P (16..63) when most non-zero big-endian 16-bit values of
     ``sample`` lie within P/16 + 1 of a multiple of P, else 0."""
-    vals = [v for v in struct.unpack(">%dH" % (len(sample) // 2), sample[:len(sample) & ~1])
-            if v]
-    if len(vals) < 256:
+    values = [value for value in
+              struct.unpack(">%dH" % (len(sample) // 2), sample[:len(sample) & ~1]) if value]
+    if len(values) < 256:
         return 0
-    best, best_score = 0, 0.3
+    best_period, best_score = 0, 0.3
     for period in range(16, 64):
-        tol = period // 16 + 1
+        tolerance = period // 16 + 1
         half = period >> 1
-        near = sum(1 for v in vals if abs((v + half) % period - half) <= tol)
-        score = near / len(vals) - (2 * tol + 1) / period
+        near = sum(1 for value in values if abs((value + half) % period - half) <= tolerance)
+        # fraction near the grid minus the fraction expected by chance
+        score = near / len(values) - (2 * tolerance + 1) / period
         if score > best_score:
-            best, best_score = period, score
-    return best
+            best_period, best_score = period, score
+    return best_period
 
 
-def candidate_plans(prof):
+def candidate_plans(profile):
     """Plans worth trying for this profile, best guess first.
 
     The plans for text, 16-bit words, 8-bit images and JPEG come from
-    presets.py (one candidate each, so no probe is needed). Each context
-    costs roughly 0.2 s per direction on 64 KB in CPython."""
-    h = prof.header_len
-    cm = ContextMixCodec
-    plans = []
-    if prof.kind == "text":
-        plans.append(tree_text_plan((3 | PRIMER_FAST) if prof.english else 0))
-    elif prof.kind == "words":
-        w = prof.word_size
-        plans.append(tree_tick_plan(prof.period) if prof.period else tree_words_plan(w))
-        plans.append(Plan(cm([[(POS, w)], [(POS, w), (ORDER, 1)], [(POS, w), (ORDER, 2)]]),
-                          [LaneSplitTransform(w, h)], name="words-lanes"))
-    elif prof.kind == "image8":
-        plans.append(image_plan2(prof.width))
-    elif prof.kind == "jpeg":
-        plans.append(jpeg_plan2(h, prof.tiff))
-    elif prof.kind == "random":
+    presets.py. Each context costs roughly 0.2 s per direction on 64 KB in
+    CPython."""
+    start = profile.header_len
+    if profile.kind == "text":
+        return [tree_text_plan((3 | PRIMER_FAST) if profile.english else 0)]
+    if profile.kind == "words":
+        width = profile.word_size
+        if profile.period:
+            first = tree_tick_plan(profile.period)
+        else:
+            first = tree_words_plan(width)
+        lanes = Plan(ContextMixCodec([[(POS, width)], [(POS, width), (ORDER, 1)],
+                                      [(POS, width), (ORDER, 2)]]),
+                     [LaneSplitTransform(width, start)], name="words-lanes")
+        return [first, lanes]
+    if profile.kind == "image8":
+        return [image_plan2(profile.width)]
+    if profile.kind == "jpeg":
+        return [jpeg_plan2(start, profile.tiff)]
+    if profile.kind == "random":
         # Already-compressed data: keep the model cheap, raw fallback guards it.
-        plans.append(Plan(cm([[(ORDER, 1)], [(ORDER, 2)]]), name="binary-light"))
-    else:
-        plans.append(Plan(cm([[(ORDER, 1)], [(ORDER, 2)], [(ORDER, 3)]]), name="generic"))
-        plans.append(Plan(cm([[(ORDER, 1)], [(ORDER, 2)]]),
-                          [DeltaTransform(1, h)], name="generic-delta"))
-    return plans
+        return [Plan(ContextMixCodec([[(ORDER, 1)], [(ORDER, 2)]]), name="binary-light")]
+    return [Plan(ContextMixCodec([[(ORDER, 1)], [(ORDER, 2)], [(ORDER, 3)]]), name="generic"),
+            Plan(ContextMixCodec([[(ORDER, 1)], [(ORDER, 2)]]),
+                 [DeltaTransform(1, start)], name="generic-delta")]
 
 
-def choose_plan(data, prof=None, log=None):
+def choose_plan(data, profile=None, log=None):
     """Pick the plan to use. With several candidates, compress a probe slice
     with each and keep the smallest."""
-    if prof is None:
-        prof = analyze(data)
-    plans = candidate_plans(prof)
+    if profile is None:
+        profile = analyze(data)
+    plans = candidate_plans(profile)
     if log:
-        log("profile: %r" % prof)
+        log("profile: %r" % profile)
     if len(plans) == 1:
         return plans[0]
-    probe = data[:prof.header_len + PROBE_BYTES]
-    best = None
+    probe = data[:profile.header_len + PROBE_BYTES]
+    best_size = best_plan = None
     for plan in plans:
         size = len(_probe_version(plan).apply(probe))
         if log:
             log("probe %6d  %s" % (size, plan.describe()))
-        if best is None or size < best[0]:
-            best = (size, plan)
-    return best[1]
+        if best_plan is None or size < best_size:
+            best_size, best_plan = size, plan
+    return best_plan
 
 
 def _probe_version(plan):

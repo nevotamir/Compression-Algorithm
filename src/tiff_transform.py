@@ -43,31 +43,31 @@ class TiffOffsetsTransform(Transform):
         self.start = start  # where the TIFF file begins (after a wrapper)
 
     def forward(self, data):
-        return self._run(data, True)
+        return self._apply(data, True)
 
     def inverse(self, data):
-        return self._run(data, False)
+        return self._apply(data, False)
 
-    def _run(self, data, forward):
+    def _apply(self, data, forward):
         tables = _find_tables(data, self.start)
         if not tables:
             return bytes(data)
         out = bytearray(data)
-        for e, po, pc, count in tables:
-            fmt = e + "I"
+        for endian, offsets_pos, counts_pos, count in tables:
+            word = endian + "I"
             if forward:
                 order = range(count - 1, 0, -1)  # use original previous values
             else:
                 order = range(1, count)          # previous already restored
             for k in order:
-                prev, = struct.unpack_from(fmt, out, po + 4 * (k - 1))
-                size, = struct.unpack_from(fmt, out, pc + 4 * (k - 1))
-                cur, = struct.unpack_from(fmt, out, po + 4 * k)
+                previous, = struct.unpack_from(word, out, offsets_pos + 4 * (k - 1))
+                size, = struct.unpack_from(word, out, counts_pos + 4 * (k - 1))
+                current, = struct.unpack_from(word, out, offsets_pos + 4 * k)
                 if forward:
-                    cur = (cur - prev - size) & 0xFFFFFFFF
+                    current = (current - previous - size) & 0xFFFFFFFF
                 else:
-                    cur = (cur + prev + size) & 0xFFFFFFFF
-                struct.pack_into(fmt, out, po + 4 * k, cur)
+                    current = (current + previous + size) & 0xFFFFFFFF
+                struct.pack_into(word, out, offsets_pos + 4 * k, current)
         return bytes(out)
 
     def write_params(self, out):
@@ -81,42 +81,53 @@ class TiffOffsetsTransform(Transform):
 
 # ---- Functions ---- #
 
+def _overlaps(span, others):
+    """True if byte range ``span`` intersects any range in ``others``."""
+    start, end = span
+    return any(start < other_end and other_start < end for other_start, other_end in others)
+
+
 def _find_tables(data, base):
     """[(endian, offsets_pos, counts_pos, usable_count)] in absolute positions
     of ``data``, or [] if there is nothing safe to transform."""
-    n = len(data)
-    if base + 8 > n or bytes(data[base:base + 4]) not in (b"II*\x00", b"MM\x00*"):
+    length = len(data)
+    if base + 8 > length or bytes(data[base:base + 4]) not in (b"II*\x00", b"MM\x00*"):
         return []
-    e = "<" if data[base] == 0x49 else ">"
-    ifd, = struct.unpack_from(e + "I", data, base + 4)
-    ifd += base
-    if ifd + 2 > n:
+    endian = "<" if data[base] == 0x49 else ">"
+    directory, = struct.unpack_from(endian + "I", data, base + 4)
+    directory += base
+    if directory + 2 > length:
         return []
-    entries, = struct.unpack_from(e + "H", data, ifd)
-    ifd_end = ifd + 2 + 12 * entries + 4
-    if ifd_end > n:
+    entry_count, = struct.unpack_from(endian + "H", data, directory)
+    directory_end = directory + 2 + 12 * entry_count + 4
+    if directory_end > length:
         return []
     tags = {}
-    for k in range(entries):
-        tag, typ, cnt, val = struct.unpack_from(e + "HHII", data, ifd + 2 + 12 * k)
-        tags[tag] = (typ, cnt, val)
-    used = [(ifd, ifd_end), (base, base + 8)]
-    out = []
-    for off_tag, cnt_tag in TAG_PAIRS:
-        if off_tag not in tags or cnt_tag not in tags:
+    for k in range(entry_count):
+        tag, field_type, count, value = struct.unpack_from(endian + "HHII", data,
+                                                           directory + 2 + 12 * k)
+        tags[tag] = (field_type, count, value)
+    used = [(directory, directory_end), (base, base + 8)]
+    tables = []
+    for offsets_tag, counts_tag in TAG_PAIRS:
+        if offsets_tag not in tags or counts_tag not in tags:
             continue
-        (t1, c1, v1), (t2, c2, v2) = tags[off_tag], tags[cnt_tag]
-        if t1 != 4 or t2 != 4 or c1 != c2 or c1 < 2:
+        (offsets_type, offsets_count, offsets_value) = tags[offsets_tag]
+        (counts_type, counts_count, counts_value) = tags[counts_tag]
+        # both tables must be LONG arrays (type 4) of the same length >= 2
+        if offsets_type != 4 or counts_type != 4 or offsets_count != counts_count \
+                or offsets_count < 2:
             continue
-        po, pc = base + v1, base + v2
-        usable = min(c1, (n - po) // 4 if n > po else 0, (n - pc) // 4 if n > pc else 0)
+        offsets_pos, counts_pos = base + offsets_value, base + counts_value
+        usable = min(offsets_count,
+                     (length - offsets_pos) // 4 if length > offsets_pos else 0,
+                     (length - counts_pos) // 4 if length > counts_pos else 0)
         if usable < 2:
             continue
-        spans = [(po, po + 4 * c1), (pc, pc + 4 * c1)]
-        if any(a < d and c < b for a, b in spans[:1] for c, d in spans[1:] + used):
+        offsets_span = (offsets_pos, offsets_pos + 4 * offsets_count)
+        counts_span = (counts_pos, counts_pos + 4 * offsets_count)
+        if _overlaps(offsets_span, [counts_span] + used) or _overlaps(counts_span, used):
             continue
-        if any(a < d and c < b for a, b in spans[1:] for c, d in used):
-            continue
-        used.extend(spans)
-        out.append((e, po, pc, usable))
-    return out
+        used += [offsets_span, counts_span]
+        tables.append((endian, offsets_pos, counts_pos, usable))
+    return tables

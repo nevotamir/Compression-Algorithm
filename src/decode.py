@@ -30,10 +30,11 @@ from presets import PRESET_BLOBS  # noqa: E402
 # ---- Functions ---- #
 
 def decode(encoded):
+    """Inverse of ``encode.encode``."""
     encoded = bytes(encoded)
     if not encoded:
         return b""
-    plan, n, payload, diffs = unpack(encoded, PRESET_BLOBS)
+    plan, length, payload, diffs = unpack(encoded, PRESET_BLOBS)
     if diffs is None:
-        return plan.undo(payload, n)
-    return restore(diffs, plan.undo(payload, n - HEADER_LEN))
+        return plan.undo(payload, length)
+    return restore(diffs, plan.undo(payload, length - HEADER_LEN))

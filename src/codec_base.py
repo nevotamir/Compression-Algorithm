@@ -22,7 +22,29 @@ Description:
 
 # ---- Classes ---- #
 
-class Transform(object):
+class Component(object):
+    """What codecs and transforms share: a small integer id (set by each
+    subclass, stored in the header) and their parameters in the header."""
+
+    def write_params(self, out):
+        """Append this object's parameters to bytearray ``out``."""
+        raise NotImplementedError
+
+    @classmethod
+    def read_params(cls, buf, pos):
+        """Read parameters written by ``write_params``. Returns (obj, pos)."""
+        raise NotImplementedError
+
+    def describe(self):
+        """Short readable summary for logs."""
+        return "%s(%s)" % (type(self).__name__, ", ".join(
+            "%s=%r" % item for item in sorted(vars(self).items())))
+
+    def __repr__(self):
+        return self.describe()
+
+
+class Transform(Component):
     transform_id = None  # unique small int, set by subclasses
 
     def forward(self, data):
@@ -33,21 +55,8 @@ class Transform(object):
         """Undo ``forward``."""
         raise NotImplementedError
 
-    def write_params(self, out):
-        """Append this transform's parameters to bytearray ``out``."""
-        raise NotImplementedError
 
-    @classmethod
-    def read_params(cls, buf, pos):
-        """Read parameters written by ``write_params``. Returns (obj, pos)."""
-        raise NotImplementedError
-
-    def __repr__(self):
-        return "%s(%s)" % (type(self).__name__, ", ".join(
-            "%s=%r" % kv for kv in sorted(vars(self).items())))
-
-
-class Codec(object):
+class Codec(Component):
     codec_id = None  # unique small int, set by subclasses
 
     def encode(self, data):
@@ -57,17 +66,6 @@ class Codec(object):
     def decode(self, payload, n):
         """Compressed payload -> the original ``n`` bytes."""
         raise NotImplementedError
-
-    def write_params(self, out):
-        raise NotImplementedError
-
-    @classmethod
-    def read_params(cls, buf, pos):
-        raise NotImplementedError
-
-    def __repr__(self):
-        return "%s(%s)" % (type(self).__name__, ", ".join(
-            "%s=%r" % kv for kv in sorted(vars(self).items())))
 
 
 # ---- Functions ---- #

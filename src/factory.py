@@ -51,68 +51,60 @@ PRESET_BASE = 64
 # ---- Classes ---- #
 
 class Plan(object):
+    """Transforms applied in order, then one codec."""
+
     def __init__(self, codec, transforms=(), name=""):
         self.codec = codec
         self.transforms = list(transforms)
         self.name = name  # for logs only, not stored
 
     def describe(self):
-        parts = [repr(t) for t in self.transforms]
-        desc = getattr(self.codec, "describe", None)
-        parts.append(desc() if desc else repr(self.codec))
+        parts = [transform.describe() for transform in self.transforms]
+        parts.append(self.codec.describe())
         return (self.name + ": " if self.name else "") + " | ".join(parts)
 
     # ---- running a plan ----------------------------------------------------
     def apply(self, data):
-        for t in self.transforms:
-            data = t.forward(data)
+        for transform in self.transforms:
+            data = transform.forward(data)
         return self.codec.encode(data)
 
     def undo(self, payload, n):
         data = self.codec.decode(payload, n)
-        for t in reversed(self.transforms):
-            data = t.inverse(data)
+        for transform in reversed(self.transforms):
+            data = transform.inverse(data)
         return data
 
     # ---- header ------------------------------------------------------------
     def write(self, out):
         write_varint(out, len(self.transforms))
-        for t in self.transforms:
-            write_varint(out, t.transform_id)
-            t.write_params(out)
+        for transform in self.transforms:
+            write_varint(out, transform.transform_id)
+            transform.write_params(out)
         write_varint(out, self.codec.codec_id)
         self.codec.write_params(out)
 
 
 # ---- Functions ---- #
 
-def build_codec(codec_id, buf, pos):
-    """Factory: build the codec with id ``codec_id`` from header bytes."""
-    try:
-        cls = CODECS[codec_id]
-    except KeyError:
-        raise ValueError("unknown codec id %d" % codec_id)
-    return cls.read_params(buf, pos)
-
-
-def build_transform(transform_id, buf, pos):
-    """Factory: build the transform with id ``transform_id`` from header bytes."""
-    try:
-        cls = TRANSFORMS[transform_id]
-    except KeyError:
-        raise ValueError("unknown transform id %d" % transform_id)
-    return cls.read_params(buf, pos)
+def _build(registry, kind, object_id, buf, pos):
+    """Factory: build the codec or transform with id ``object_id`` of
+    ``registry`` from its header bytes. Returns (object, pos)."""
+    if object_id not in registry:
+        raise ValueError("unknown %s id %d" % (kind, object_id))
+    return registry[object_id].read_params(buf, pos)
 
 
 def read_plan(buf, pos):
-    count, pos = read_varint(buf, pos)
+    """Inverse of ``Plan.write``. Returns (plan, pos)."""
+    transform_count, pos = read_varint(buf, pos)
     transforms = []
-    for _ in range(count):
-        tid, pos = read_varint(buf, pos)
-        t, pos = build_transform(tid, buf, pos)
-        transforms.append(t)
-    cid, pos = read_varint(buf, pos)
-    codec, pos = build_codec(cid, buf, pos)
+    for _ in range(transform_count):
+        transform_id, pos = read_varint(buf, pos)
+        transform, pos = _build(TRANSFORMS, "transform", transform_id, buf, pos)
+        transforms.append(transform)
+    codec_id, pos = read_varint(buf, pos)
+    codec, pos = _build(CODECS, "codec", codec_id, buf, pos)
     return Plan(codec, transforms), pos
 
 
@@ -129,26 +121,26 @@ def pack(plan, n, payload, diffs=None, presets=()):
     write_varint(out, (n << 1) | (diffs is not None))
     if diffs is not None:
         write_diffs(out, diffs)
-    blob = plan_bytes(plan)
-    if blob in presets:
-        write_varint(out, PRESET_BASE + presets.index(blob))
+    plan_header = plan_bytes(plan)
+    if plan_header in presets:
+        write_varint(out, PRESET_BASE + presets.index(plan_header))
     else:
-        out += blob
+        out += plan_header
     out += payload
     return bytes(out)
 
 
 def unpack(encoded, presets=()):
     """Returns (plan, n, payload, diffs); diffs is None without a .mat header."""
-    v, pos = read_varint(encoded, 0)
-    n = v >> 1
+    first, pos = read_varint(encoded, 0)
+    n = first >> 1
     diffs = None
-    if v & 1:
+    if first & 1:
         diffs, pos = read_diffs(encoded, pos)
-    count, after = read_varint(encoded, pos)
-    if count >= PRESET_BASE:
-        plan, _ = read_plan(presets[count - PRESET_BASE], 0)
-        pos = after
+    transform_count, after_count = read_varint(encoded, pos)
+    if transform_count >= PRESET_BASE:
+        plan, _ = read_plan(presets[transform_count - PRESET_BASE], 0)
+        pos = after_count
     else:
         plan, pos = read_plan(encoded, pos)
     return plan, n, encoded[pos:], diffs

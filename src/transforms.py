@@ -35,16 +35,16 @@ class DeltaTransform(Transform):
 
     def forward(self, data):
         out = bytearray(data)
-        s = self.stride
-        for i in range(self.start + s, len(data)):
-            out[i] = (data[i] - data[i - s]) & 0xFF
+        stride = self.stride
+        for i in range(self.start + stride, len(data)):
+            out[i] = (data[i] - data[i - stride]) & 0xFF
         return bytes(out)
 
     def inverse(self, data):
         out = bytearray(data)
-        s = self.stride
-        for i in range(self.start + s, len(out)):
-            out[i] = (out[i] + out[i - s]) & 0xFF
+        stride = self.stride
+        for i in range(self.start + stride, len(out)):
+            out[i] = (out[i] + out[i - stride]) & 0xFF
         return bytes(out)
 
     def write_params(self, out):
@@ -71,26 +71,28 @@ class LaneSplitTransform(Transform):
         self.width = width
         self.start = start
 
-    def _split(self, n):
-        start = min(self.start, n)
-        body = (n - start) // self.width * self.width
-        return start, start + body
+    def _body_range(self, length):
+        """(start, end) of the whole records after the untouched prefix."""
+        start = min(self.start, length)
+        body_length = (length - start) // self.width * self.width
+        return start, start + body_length
 
     def forward(self, data):
-        a, b = self._split(len(data))
-        w = self.width
-        body = data[a:b]
-        lanes = b"".join(body[k::w] for k in range(w))
-        return data[:a] + lanes + data[b:]
+        start, end = self._body_range(len(data))
+        width = self.width
+        body = data[start:end]
+        lanes = b"".join(body[lane::width] for lane in range(width))
+        return data[:start] + lanes + data[end:]
 
     def inverse(self, data):
-        a, b = self._split(len(data))
-        w = self.width
-        count = (b - a) // w
-        body = bytearray(b - a)
-        for k in range(w):
-            body[k::w] = data[a + k * count:a + (k + 1) * count]
-        return data[:a] + bytes(body) + data[b:]
+        start, end = self._body_range(len(data))
+        width = self.width
+        record_count = (end - start) // width
+        body = bytearray(end - start)
+        for lane in range(width):
+            lane_start = start + lane * record_count
+            body[lane::width] = data[lane_start:lane_start + record_count]
+        return data[:start] + bytes(body) + data[end:]
 
     def write_params(self, out):
         write_varint(out, self.width)
