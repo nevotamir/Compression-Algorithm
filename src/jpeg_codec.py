@@ -57,6 +57,7 @@ class _Cut(object):
 
 class JpegCodec(Codec):
     codec_id = 2
+    model_version = 1  # jpeg_model.code_scan version
 
     def __init__(self, inner=None):
         # inner: ContextMixCodec for the bytes that are not JPEG scans
@@ -95,7 +96,7 @@ class JpegCodec(Codec):
             enc = BinaryEncoder()
             coder = BitCoder(enc=enc)
             for cut in cuts:
-                code_scan(coder, cut.info, cut.blocks)
+                code_scan(coder, cut.info, cut.blocks, self.model_version)
             out += enc.finish()
         return bytes(out)
 
@@ -124,7 +125,7 @@ class JpegCodec(Codec):
             cuts.append((info, blocks, ntail, tail, lone))
         coder = BitCoder(dec=BinaryDecoder(payload, pos))
         for info, blocks, _, _, _ in cuts:
-            code_scan(coder, info, blocks)
+            code_scan(coder, info, blocks, self.model_version)
         out = bytearray()
         last = 0
         for info, blocks, ntail, tail, lone in cuts:
@@ -133,6 +134,17 @@ class JpegCodec(Codec):
             last = info.start
         out += rest[last:]
         return bytes(out)
+
+
+class JpegCodec2(JpegCodec):
+    """Same container, coefficient model version 2 (more contexts for the
+    magnitude size and the sign of interior coefficients; ~0.15 s slower
+    per direction on 64 KB)."""
+    codec_id = 4
+    model_version = 2
+
+    def describe(self):
+        return "jpeg2[%s]" % self.inner.describe()
 
 
 # ---- Functions ---- #

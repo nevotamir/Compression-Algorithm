@@ -28,7 +28,9 @@ from operator import sub
 
 from cm_codec import ORDER, POS, ContextMixCodec
 from factory import Plan
-from presets import image_plan, jpeg_plan, tree_text_plan, tree_words_plan, words_plan
+from presets import (image_plan2, jpeg_plan2, tree_text_plan, tree_tick_plan, tree_words_plan,
+                     words_plan)
+from tree_cm import PRIMER_FAST
 from raw_codec import RawCodec
 from transforms import DeltaTransform, LaneSplitTransform
 
@@ -62,6 +64,7 @@ class Profile(object):
         self.kind = "binary"    # text | image8 | jpeg | words | binary
         self.width = 0          # image width in bytes (image8)
         self.word_size = 0      # record size (words)
+        self.period = 0         # clock period of big-endian 16-bit words (0: none)
         self.tiff = False       # payload is a TIFF file
         self.english = False    # text with common English words (use the primer)
         self.notes = []
@@ -204,6 +207,8 @@ def analyze(data):
             prof.kind = "words"
             prof.word_size = w
             prof.notes.append("lane entropies %s" % ["%.2f" % h for h in lanes])
+            if w == 2:
+                prof.period = _clock_period(sample)
             return prof
 
     stride, diff, diff1 = _best_stride(payload)
@@ -217,6 +222,24 @@ def analyze(data):
     return prof
 
 
+def _clock_period(sample):
+    """Period P (16..63) when most non-zero big-endian 16-bit values of
+    ``sample`` lie within P/16 + 1 of a multiple of P, else 0."""
+    vals = [v for v in struct.unpack(">%dH" % (len(sample) // 2), sample[:len(sample) & ~1])
+            if v]
+    if len(vals) < 256:
+        return 0
+    best, best_score = 0, 0.3
+    for period in range(16, 64):
+        tol = period // 16 + 1
+        half = period >> 1
+        near = sum(1 for v in vals if abs((v + half) % period - half) <= tol)
+        score = near / len(vals) - (2 * tol + 1) / period
+        if score > best_score:
+            best, best_score = period, score
+    return best
+
+
 def candidate_plans(prof):
     """Plans worth trying for this profile, best guess first.
 
@@ -227,16 +250,16 @@ def candidate_plans(prof):
     cm = ContextMixCodec
     plans = []
     if prof.kind == "text":
-        plans.append(tree_text_plan(2 if prof.english else 0))
+        plans.append(tree_text_plan((3 | PRIMER_FAST) if prof.english else 0))
     elif prof.kind == "words":
         w = prof.word_size
-        plans.append(tree_words_plan(w))
+        plans.append(tree_tick_plan(prof.period) if prof.period else tree_words_plan(w))
         plans.append(Plan(cm([[(POS, w)], [(POS, w), (ORDER, 1)], [(POS, w), (ORDER, 2)]]),
                           [LaneSplitTransform(w, h)], name="words-lanes"))
     elif prof.kind == "image8":
-        plans.append(image_plan(prof.width))
+        plans.append(image_plan2(prof.width))
     elif prof.kind == "jpeg":
-        plans.append(jpeg_plan(h, prof.tiff))
+        plans.append(jpeg_plan2(h, prof.tiff))
     elif prof.kind == "random":
         # Already-compressed data: keep the model cheap, raw fallback guards it.
         plans.append(Plan(cm([[(ORDER, 1)], [(ORDER, 2)]]), name="binary-light"))

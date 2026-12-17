@@ -25,12 +25,12 @@ Description:
 
 # ---- Imports ---- #
 
-from cm_codec import (BYTE, GRAD, MATCH, MEAN, ORDER, POS, QBYTE, WORD,
+from cm_codec import (BYTE, GRAD, MATCH, MEAN, ORDER, POS, QBYTE, TICK, WORD,
                       ContextMixCodec)
 from factory import Plan, plan_bytes
-from jpeg_codec import JpegCodec
+from jpeg_codec import JpegCodec, JpegCodec2
 from tiff_transform import TiffOffsetsTransform
-from tree_cm import INDIRECT, TreeContextMixCodec
+from tree_cm import INDIRECT, PRIMER_FAST, TreeContextMixCodec
 
 
 # ---- Constants ---- #
@@ -72,6 +72,19 @@ def tree_words_plan(w):
                 name="words-tree")
 
 
+def tree_tick_plan(period):
+    # Big-endian 16-bit values that sit near multiples of `period` (event
+    # times on a clock grid): tree_words_plan(2) plus a context made of the
+    # recent drift of the values around the grid (TICK atom) and the
+    # previous byte.
+    return Plan(TreeContextMixCodec([[(POS, 2), (BYTE, 1)], [(POS, 2), (ORDER, 2)],
+                                     [(POS, 2), (MEAN, 2 + (32 << 8))],
+                                     [(POS, 2), (TICK, period | (32 << 6) | (1 << 12)),
+                                      (BYTE, 1)]],
+                                    limits=15, lr=6, apm_rate=7, mix2=1),
+                name="words-tick")
+
+
 def words_plan(w):
     return Plan(ContextMixCodec([[(POS, w), (BYTE, 1)], [(POS, w), (ORDER, w)],
                                  [(POS, w), (MEAN, w + (32 << 8))]], apm=APM_ORDER0),
@@ -84,6 +97,17 @@ def image_plan(w):
                 name="image")
 
 
+def image_plan2(w):
+    # 8-bit image: the previous two pixels (ORDER 2) as one context, which
+    # also catches horizontal texture, the pixel above, the gradient
+    # predictor, the coarse (left, above) pair and the left pixel alone;
+    # slower-settling counters (limit 62).
+    return Plan(ContextMixCodec([[(ORDER, 2)], [(BYTE, w)], [(GRAD, w)],
+                                 [(QBYTE, 8 + 2), (QBYTE, w * 8 + 2)], [(BYTE, 1)]],
+                                limit=62, apm=APM_ORDER1),
+                name="image")
+
+
 def jpeg_plan(h, tiff):
     # JPEG recompression: scans are modelled as DCT coefficients, the
     # remaining bytes (TIFF tables, JPEG headers) by a small byte model.
@@ -93,6 +117,14 @@ def jpeg_plan(h, tiff):
     return Plan(JpegCodec(rest), transforms, name="jpeg")
 
 
+def jpeg_plan2(h, tiff):
+    # jpeg_plan with coefficient model version 2 (JpegCodec2).
+    plan = jpeg_plan(h, tiff)
+    return Plan(JpegCodec2(plan.codec.inner), plan.transforms, name="jpeg")
+
+
 PRESET_PLANS = [text_plan(), words_plan(2), image_plan(512), jpeg_plan(0, True),
-                tree_text_plan(2), tree_text_plan(0), tree_words_plan(2)]
+                tree_text_plan(2), tree_text_plan(0), tree_words_plan(2),
+                tree_text_plan(3 | PRIMER_FAST), image_plan2(512), tree_tick_plan(48),
+                jpeg_plan2(0, True)]
 PRESET_BLOBS = [plan_bytes(p) for p in PRESET_PLANS]
