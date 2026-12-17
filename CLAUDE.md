@@ -31,10 +31,12 @@ Goal: the smallest possible compressed output on the four course sample files.
 ## Architecture (src/)
 - `encode.py`: `analysis.choose_plan` picks a plan, `factory.pack` writes it into the header, raw fallback if not smaller.
 - `decode.py`: `factory.unpack` rebuilds the plan from the header (codec/transform ids + params) and undoes it.
-- `analysis.py`: preprocessing. Detects the .mat wrapper, then text / 16-bit words / 8-bit image (width) / JPEG / binary, and returns candidate plans; several candidates are compared on a 4 KB probe (run with 2^18-slot CM tables, which is about twice as fast and ranks them the same).
+- `analysis.py`: preprocessing. Detects the .mat wrapper, then text / 16-bit words / 8-bit image (width) / JPEG (TIFF with JPEG tiles -> JpegCodec) / binary, and returns candidate plans; several candidates are compared on a 4 KB probe (run with 2^18-slot CM tables, which is about twice as fast and ranks them the same).
 - `factory.py`: `Plan` (transforms + codec), registries `CODECS`/`TRANSFORMS`, container format.
 - `codec_base.py`: `Codec` and `Transform` interfaces. New codec/transform = subclass, new id, register in `factory.py`.
 - `cm_codec.py`: bitwise context-mixing coder; contexts are lists of atoms (ORDER, BYTE, POS, WORD, GRAD, AVG) chosen per file. The model runs in a kernel generated per context list (`build_kernel`: loops unrolled, hashing + range coder inlined, compiled with exec at run time); `tests/test_cm_kernel.py` checks it is bit-identical to the plain reference loop. About 0.2 s per context per direction on 64 KB, so plans use <= 3 contexts.
+- `jpeg_codec.py` (codec 2): lossless JPEG recompression. Cuts baseline JPEG scans out (`jpeg_format.py`: parse, Huffman decode/encode, verified bit-exact, truncated scans keep leftover bits), codes DCT coefficients with `jpeg_model.py` (CM with neighbour-block contexts and Lepton-style edge/DC prediction), and the remaining bytes with an inner ContextMixCodec.
+- `tiff_transform.py` (transform 3): TIFF tile/strip offsets -> offset - previous offset - previous count (zeros for contiguous tiles).
 - `transforms.py`: Delta(stride), LaneSplit(width). `rangecoder.py`: binary arithmetic coder. `bitio.py`: varints.
 - Code must stay Python 3.8 compatible and stdlib only.
 - Tests: `uv run python -m unittest discover -s tests`. Sizes and times: `uv run python scripts/report_sizes.py [--lengths]`.

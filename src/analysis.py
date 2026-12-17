@@ -28,7 +28,9 @@ from operator import sub
 
 from cm_codec import AVG, BYTE, GRAD, ORDER, POS, WORD, ContextMixCodec
 from factory import Plan
+from jpeg_codec import JpegCodec
 from raw_codec import RawCodec
+from tiff_transform import TiffOffsetsTransform
 from transforms import DeltaTransform, LaneSplitTransform
 
 
@@ -57,6 +59,7 @@ class Profile(object):
         self.kind = "binary"    # text | image8 | jpeg | words | binary
         self.width = 0          # image width in bytes (image8)
         self.word_size = 0      # record size (words)
+        self.tiff = False       # payload is a TIFF file
         self.notes = []
 
     def __repr__(self):
@@ -170,6 +173,7 @@ def analyze(data):
 
     tiff = _tiff_info(payload)
     if tiff is not None:
+        prof.tiff = True
         comp = tiff.get(259)
         prof.notes.append("tiff compression=%s" % comp)
         if comp in (6, 7):
@@ -229,7 +233,14 @@ def candidate_plans(prof):
         plans.append(Plan(cm([[(BYTE, 1)], [(BYTE, w)], [(GRAD, w)]]), name="image"))
         plans.append(Plan(cm([[(ORDER, 1)], [(BYTE, w)], [(BYTE, 1), (BYTE, w)]]),
                           [DeltaTransform(1, h)], name="image-delta"))
-    elif prof.kind in ("jpeg", "random"):
+    elif prof.kind == "jpeg":
+        # JPEG recompression: scans are modelled as DCT coefficients, the
+        # remaining bytes (TIFF tables, JPEG headers) by a small byte model.
+        # The TIFF tile offset table becomes zeros with TiffOffsetsTransform.
+        rest = cm([[(ORDER, 2)], [(BYTE, 4)], [(POS, 4), (BYTE, 4)]])
+        transforms = [TiffOffsetsTransform(h)] if prof.tiff else []
+        plans.append(Plan(JpegCodec(rest), transforms, name="jpeg"))
+    elif prof.kind == "random":
         # Already-compressed data: keep the model cheap, raw fallback guards it.
         plans.append(Plan(cm([[(ORDER, 1)], [(ORDER, 2)]]), name="binary-light"))
     else:
