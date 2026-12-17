@@ -181,7 +181,7 @@ def reference_match(hist, i, minlen, mtab, mptr, mlen):
         mtab[key] = i + 1
     if not mlen:
         return mtab, mptr, mlen, 65536
-    bucket = mlen if mlen < 16 else 16 + (mlen >> 3)
+    bucket = mlen if mlen < 16 else (16 + (mlen >> 3) if mlen < 256 else 48)
     return mtab, mptr, mlen, hist[mptr] | (bucket << 8)
 
 
