@@ -34,7 +34,7 @@ Goal: the smallest possible compressed output on the four course sample files.
 - `analysis.py`: preprocessing. Detects the .mat wrapper, then text / 16-bit words / 8-bit image (width) / JPEG / binary, and returns candidate plans; several candidates are compared on a 4 KB probe.
 - `factory.py`: `Plan` (transforms + codec), registries `CODECS`/`TRANSFORMS`, container format.
 - `codec_base.py`: `Codec` and `Transform` interfaces. New codec/transform = subclass, new id, register in `factory.py`.
-- `cm_codec.py`: bitwise context-mixing coder; contexts are lists of atoms (ORDER, BYTE, POS, WORD, GRAD, AVG) chosen per file. About 0.3 s per context per direction on 64 KB, so plans use <= 3 contexts.
+- `cm_codec.py`: bitwise context-mixing coder; contexts are lists of atoms (ORDER, BYTE, POS, WORD, GRAD, AVG) chosen per file. The model runs in a kernel generated per context list (`build_kernel`: loops unrolled, hashing + range coder inlined, compiled with exec at run time); `tests/test_cm_kernel.py` checks it is bit-identical to the plain reference loop. About 0.2 s per context per direction on 64 KB, so plans use <= 3 contexts.
 - `transforms.py`: Delta(stride), LaneSplit(width). `rangecoder.py`: binary arithmetic coder. `bitio.py`: varints.
 - Code must stay Python 3.8 compatible and stdlib only.
 - Tests: `uv run python -m unittest discover -s tests`. Sizes and times: `uv run python scripts/report_sizes.py [--lengths]`.

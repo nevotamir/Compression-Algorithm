@@ -12,7 +12,7 @@ Description:
         uv run python -m unittest discover -s tests
     Or alone, for the full report (extra flags after the file name):
         uv run python tests/test_timings.py [--fine] [--repeat N] [--cprofile] [files...]
-      --fine      also time the CM context hashing (called once per byte)
+      --fine      also time building the specialised CM kernel
       --repeat N  plain times are the best of N runs (default 1)
       --cprofile  also print the 15 most expensive functions per file
 """
@@ -76,7 +76,7 @@ class ProfilerSelfTest(unittest.TestCase):
         self.assertEqual(before, (encode_mod.encode, decode_mod.decode, encode_mod.choose_plan))
         names = [row[1] for row in prof.enc_tree.rows()]
         self.assertIn("choose_plan", names)
-        self.assertIn("ContextMixCodec._context_hashes", names)
+        self.assertIn("build_kernel", names)
         self.assertIn("ContextMixCodec.decode", [row[1] for row in prof.dec_tree.rows()])
 
 
