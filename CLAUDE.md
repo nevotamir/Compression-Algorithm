@@ -44,6 +44,7 @@ Goal: the smallest possible compressed output on the four course sample files.
 - Tests: `uv run python -m unittest discover -s tests`. Sizes and times: `uv run python scripts/report_sizes.py [--lengths]`.
 - Space saved per sample (original, compressed, bytes and % saved, total): `uv run python tests/test_compression.py`. Also runs in the unittest suite and fails if a sample does not round-trip or grows.
 - Timing profile per sample and per stage (analyze, plan probes, transforms, codec, pack): `uv run python tests/test_timings.py [--fine] [--repeat N] [--cprofile]`. Also runs in the unittest suite and fails if any sample's encode+decode reaches 5 s.
+- General-file benchmark: `uv run python scripts/make_corpus.py [--download] [--silesia]` fills `data/corpus/` (generated edge cases and file types, files from the Python install, damaged samples; `--download` adds Canterbury/Calgary/artificial/large, cut to 1 MiB plus 64 KB slices). Then `uv run python scripts/benchmark.py [--max-size N] [--filter T] [--samples] [--csv F] [--md F]`: fresh process per encode/decode with timeout, size/bpb/times/round trip, zlib/bz2/lzma sizes as reference only, flags crashes, mismatches, SLOW (>5 s at <=66 KB) and GREW. `tests/test_general_files.py` runs the generated set at 1/64 scale.
 - Runtime variation over repeated runs (min/median/mean/max/stdev per sample, worst run vs 5 s): `uv run python scripts/runtime_loop.py [-n N] [--fresh] [--runs] [--csv F]`. `--fresh` runs each encode and decode in a new process, like the grader.
 
 ## Dev setup
