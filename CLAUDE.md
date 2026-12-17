@@ -31,7 +31,7 @@ Goal: the smallest possible compressed output on the four course sample files.
 ## Architecture (src/)
 - `encode.py`: `analysis.choose_plan` picks a plan, `factory.pack` writes it into the header, raw fallback if not smaller.
 - `decode.py`: `factory.unpack` rebuilds the plan from the header (codec/transform ids + params) and undoes it.
-- `analysis.py`: preprocessing. Detects the .mat wrapper, then text / 16-bit words / 8-bit image (width) / JPEG / binary, and returns candidate plans; several candidates are compared on a 4 KB probe.
+- `analysis.py`: preprocessing. Detects the .mat wrapper, then text / 16-bit words / 8-bit image (width) / JPEG / binary, and returns candidate plans; several candidates are compared on a 4 KB probe (run with 2^18-slot CM tables, which is about twice as fast and ranks them the same).
 - `factory.py`: `Plan` (transforms + codec), registries `CODECS`/`TRANSFORMS`, container format.
 - `codec_base.py`: `Codec` and `Transform` interfaces. New codec/transform = subclass, new id, register in `factory.py`.
 - `cm_codec.py`: bitwise context-mixing coder; contexts are lists of atoms (ORDER, BYTE, POS, WORD, GRAD, AVG) chosen per file. About 0.3 s per context per direction on 64 KB, so plans use <= 3 contexts.
