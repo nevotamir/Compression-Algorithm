@@ -335,7 +335,7 @@ def _match_update(minlen):
             "hist[mptr - mlen - 1] == hist[i - mlen]:",
             "                mlen += 1",
             "    mtab[mh] = i + 1",
-            "mv = (hist[mptr] | ((mlen if mlen < 16 else 16 + (mlen >> 3)) << 8)) "
+            "mv = (hist[mptr] | ((mlen if mlen < 16 else (16 + (mlen >> 3) if mlen < 256 else 48)) << 8)) "
             "if mlen else 65536"]
 
 
