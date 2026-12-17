@@ -58,8 +58,9 @@ from rangecoder import BinaryDecoder, BinaryEncoder
 # ---- Constants ---- #
 
 # Context atom kinds (stored in the header, so never renumber them).
-ORDER, BYTE, POS, WORD, GRAD, AVG, MATCH, QBYTE, MEAN = range(9)
-ATOM_NAMES = ("ORDER", "BYTE", "POS", "WORD", "GRAD", "AVG", "MATCH", "QBYTE", "MEAN")
+ORDER, BYTE, POS, WORD, GRAD, AVG, MATCH, QBYTE, MEAN, TICK = range(10)
+ATOM_NAMES = ("ORDER", "BYTE", "POS", "WORD", "GRAD", "AVG", "MATCH", "QBYTE", "MEAN",
+              "TICK")
 
 # Interpolation points of squash(d) = 4096 / (1 + e^(-d/256)), as in lpaq1.
 # Integer only, so encoder and decoder agree on every platform.
@@ -237,6 +238,8 @@ def _atom_code(kind, arg):
         stride, count = arg & 255, arg >> 8
         return ["v = (sum(hist[i - %d:i:%d]) << 2) // %d if i >= %d else 1024"
                 % (stride * count, stride, count, stride * count)]
+    if kind == TICK:
+        return _tick_code(arg)
     if kind == GRAD or kind == AVG:
         lines = ["w_ = hist[i - 1] if i >= 1 else 0",
                  "n_ = hist[i - %d] if i >= %d else w_" % (arg, arg)]
@@ -246,6 +249,63 @@ def _atom_code(kind, arg):
                         "v = w_ + n_ - nw",
                         "v = 0 if v < 0 else (255 if v > 255 else v)"]
     raise ValueError("unknown context atom %d" % kind)
+
+
+def _tick_code(arg):
+    """TICK atom for big-endian 16-bit records whose values sit near
+    multiples of a period P (event times on a clock grid). Each previous
+    value x is split as x = m * P + r with |r| <= P / 2. Two parts, chosen
+    by ``arg >> 12``:
+      0  the drift of r per period over the last K records (small r only),
+         in 1/8 units, clamped to -8..8, combined with r of the last record
+      1  the drift alone
+      2  r of the last record alone (clamped to -20..20)
+      3  m of the last 1 and 2 records (each clamped to 0..7) and the drift
+    arg = P | K << 6 | part << 12 (P < 64, K < 64)."""
+    period, count, part = arg & 63, (arg >> 6) & 63, arg >> 12
+    half = period >> 1
+    lines = ["i0 = i - (i & 1)",
+             "x_ = (hist[i0 - 2] << 8 | hist[i0 - 1]) if i0 >= 2 else 0",
+             "m_ = (x_ + %d) // %d" % (half, period),
+             "r_ = x_ - m_ * %d" % period]
+    if part == 4:
+        # mean phase of the last K record boundaries relative to the current
+        # one (phases within +-10 only), and r of the last record
+        lines += ["acc = sd = nd = 0",
+                  "for j_ in range(i0 - 2, (i0 - %d if i0 >= %d else 0) - 1, -2):" % (2 * count + 2, 2 * count + 2),
+                  "    acc += hist[j_] << 8 | hist[j_ + 1]",
+                  "    ph = (%d - acc) %% %d - %d" % (half, period, half),
+                  "    if -10 <= ph <= 10:",
+                  "        sd += ph",
+                  "        nd += 1",
+                  "d_ = (2 * sd + nd) // (2 * nd) if nd else 0",
+                  "d_ = -6 if d_ < -6 else (6 if d_ > 6 else d_)",
+                  "r_ = -6 if r_ < -6 else (6 if r_ > 6 else r_)",
+                  "v = (d_ + 6) * 13 + r_ + 6"]
+        return lines
+    if part != 2:
+        lines += ["sr = sm = 0",
+                  "for j_ in range(i0 - %d if i0 >= %d else 0, i0, 2):" % (2 * count, 2 * count),
+                  "    y_ = hist[j_] << 8 | hist[j_ + 1]",
+                  "    k_ = (y_ + %d) // %d" % (half, period),
+                  "    e_ = y_ - k_ * %d" % period,
+                  "    if -8 <= e_ <= 8:",
+                  "        sr += e_",
+                  "        sm += k_",
+                  "q_ = (sr * 8) // sm if sm else 0",
+                  "q_ = -8 if q_ < -8 else (8 if q_ > 8 else q_)"]
+    lines.append("r_ = -20 if r_ < -20 else (20 if r_ > 20 else r_)")
+    if part == 0:
+        lines.append("v = (q_ + 8) * 64 + r_ + 20")
+    elif part == 1:
+        lines.append("v = q_ + 8")
+    elif part == 2:
+        lines.append("v = r_ + 20")
+    else:
+        lines += ["x2_ = (hist[i0 - 4] << 8 | hist[i0 - 3]) if i0 >= 4 else 0",
+                  "m2_ = (x2_ + %d) // %d" % (half, period),
+                  "v = ((q_ + 8) * 8 + (m_ if m_ < 7 else 7)) * 8 + (m2_ if m2_ < 7 else 7)"]
+    return lines
 
 
 def _bit_code(nc, j, encoding, apm):

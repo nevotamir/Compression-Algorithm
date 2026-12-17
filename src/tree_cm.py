@@ -57,6 +57,11 @@ from rangecoder import BinaryDecoder, BinaryEncoder
 # ---- Constants ---- #
 
 MAX_CODE_LEN = 15
+# The primer parameter: primer.PRIMERS index in the low 4 bits; PRIMER_FAST
+# set means the fast primer pass (see TreeContextMixCodec._run).
+PRIMER_INDEX = 15
+PRIMER_FAST = 16
+PRIMER_TAIL = 4096
 # Direct counters: slot = 16-bit probability << 8 | update count; the n-th
 # update moves the probability by 1/(n + 1.5) of the error, until the count
 # reaches the context's limit (then the rate stays fixed).
@@ -170,7 +175,7 @@ class TreeContextMixCodec(Codec):
         child, codes = build_tree(lens)
         primer = b""
         if self.primer:
-            primer = bytes(b for b in PRIMERS[self.primer] if lens[b])
+            primer = bytes(b for b in PRIMERS[self.primer & PRIMER_INDEX] if lens[b])
         P = len(primer)
         hist = bytearray(primer) + data
         nc = len(self.contexts)
@@ -208,8 +213,17 @@ class TreeContextMixCodec(Codec):
         if P or enc is not None:
             enc_kernel = build_tree_kernel(self, True)
         if P:
-            # Train on the primer: code it into a throwaway encoder.
-            enc_kernel(0, P, *common, 0, 0xFFFFFFFF, bytearray())
+            start = 0
+            if self.primer & PRIMER_FAST:
+                # Fast primer: only the context tables learn the primer,
+                # except its last PRIMER_TAIL bytes, which go through the
+                # whole model (mixer, match model) like coded data.
+                start = max(0, P - PRIMER_TAIL)
+                build_tree_kernel(self, True, True)(0, start, *common, 0, 0xFFFFFFFF,
+                                                    bytearray())
+            # Train on (the rest of) the primer: code it into a throwaway encoder.
+            if start < P:
+                enc_kernel(start, P, *common, 0, 0xFFFFFFFF, bytearray())
         if enc is not None:
             enc.x1, enc.x2 = enc_kernel(P, P + n, *common, enc.x1, enc.x2, enc.out)
             return None
@@ -448,7 +462,43 @@ def _node_code(nc, encoding, apm_rate, has_match, mix2, modes, skip):
     return L
 
 
-def tree_kernel_source(cfg, encoding):
+def _train_node_code(nc, modes):
+    """Statements that only train the context tables on one tree decision
+    (no prediction, mixing or coding): used for the fast primer pass."""
+    L = ["cm = nmul[node]", "bit = cb[d]", "d += 1"]
+    for k in range(nc):
+        L += ["i%d = H%d ^ cm" % (k, k),
+              "v%d = t%d[i%d]" % (k, k, k)]
+    for bit in (1, 0):
+        out = []
+        for k in range(nc):
+            if modes[k] == INDIRECT:
+                y = "m%d[v%d]" % (k, k)
+                tgt = "(65535 - %s)" % y if bit else "-%s" % y
+                out.append("%s += %s >> %d" % (y, tgt, HISTORY_RATE))
+                out.append("t%d[i%d] = hnext[v%d + v%d + %d]" % (k, k, k, k, bit))
+                continue
+            if modes[k] == BOTH:
+                out += ["q%d = v%d >> 32" % (k, k),
+                        "y%d = m%d[q%d]" % (k, k, k),
+                        "m%d[q%d] = y%d + (%s >> %d)" % (k, k, k, "(65535 - y%d)" % k if bit else "-y%d" % k, HISTORY_RATE),
+                        "v%d &= 4294967295" % k]
+            p = "(v%d >> 8)" % k
+            delta = ("(65535 - %s)" % p) if bit else ("-%s" % p)
+            out.append("c = v%d & 255" % k)
+            new_v = "v%d + (((%s * rate[c]) >> 16) << 8) + n%d[c]" % (k, delta, k)
+            if modes[k] == BOTH:
+                new_v = "(hnext[q%d + q%d + %d] << 32) | (%s)" % (k, k, bit, new_v)
+            out.append("t%d[i%d] = %s" % (k, k, new_v))
+        L += (["if bit:"] if bit else ["else:"]) + ["    " + o for o in out]
+    L += ["nxt = child[2 * node + bit]",
+          "if nxt < 0:",
+          "    break",
+          "node = nxt"]
+    return L
+
+
+def tree_kernel_source(cfg, encoding, train=False):
     contexts, apm_rate, match_min, mix2 = cfg.contexts, cfg.apm_rate, cfg.match_min, cfg.mix2
     nc = len(contexts)
     has_word = any(k == WORD for c in contexts for k, _ in c)
@@ -488,9 +538,12 @@ def tree_kernel_source(cfg, encoding):
         body.append("ab = (c8 & 255) * %d" % (NODE_SETS * 33))
     if encoding:
         body += ["cb = codes[hist[i]]", "d = 0"]
-    if mix2:
+    if train:
+        body += ["node = 0", "while True:"]
+        body += ["    " + s_ for s_ in _train_node_code(nc, cfg.modes())]
+    if mix2 and not train:
         body.append("wz = wsets2[c8 & 255]")
-    if has_match:
+    if has_match and not train:
         body += ["if mlen:",
                  "    ecode = codes[hist[mptr]]",
                  "    elen = len(ecode)",
@@ -501,15 +554,21 @@ def tree_kernel_source(cfg, encoding):
                  "else:",
                  "    eb = -1",
                  "    msel = 0"]
-    else:
+    elif not train:
         body.append("msel = 0")
-    body += ["node = 0", "while True:"]
-    body += ["    " + s for s in _node_code(nc, encoding, apm_rate, has_match, mix2, cfg.modes(), cfg.skip)]
+    if not train:
+        body += ["node = 0", "while True:"]
+        body += ["    " + s for s in _node_code(nc, encoding, apm_rate, has_match, mix2,
+                                                cfg.modes(), cfg.skip)]
     body.append("byte = ~nxt")
     if not encoding:
         body.append("hist[i] = byte")
     body.append("c8 = ((c8 << 8) | byte) & %d" % MASK64)
-    if minlen:
+    if minlen and train:
+        # Training only records where each minlen-byte string last occurred
+        # (so the data can match into the primer); no match is followed.
+        body += ["mtab[c8 & %d] = i + 1" % ((1 << (8 * minlen)) - 1)]
+    elif minlen:
         # mtab maps the last minlen bytes (exact, as an int) to the position
         # after their latest occurrence; a new match is measured backwards
         # (up to 32 bytes) and then followed while it keeps predicting.
@@ -547,8 +606,8 @@ def tree_kernel_source(cfg, encoding):
     return src
 
 
-def build_tree_kernel(cfg, encoding):
+def build_tree_kernel(cfg, encoding, train=False):
     namespace = {"chain": chain, "repeat": repeat}
-    exec(compile(tree_kernel_source(cfg, encoding),
+    exec(compile(tree_kernel_source(cfg, encoding, train),
                  "<tree-kernel>", "exec"), namespace)
     return namespace["kernel"]

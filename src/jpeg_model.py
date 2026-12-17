@@ -68,6 +68,8 @@ _SIZES = (
     ("EM0", 2 * 2 * 8 * 9 * 11), ("EM1", 2 * 8 * 16 * 11),
     ("EMT", 2 * 12 * 12 * 9), ("ESG", 2 * 3 * 9 * 5),
     ("DC0", 2 * 13 * 21), ("DC1", 2 * 13 * 21), ("DCS", 2), ("DCM", 2 * 17 * 2),
+    # model version 2 only:
+    ("MGN", 2 * 64 * 64 * 11), ("SGA", 2 * 64 * 9), ("SGB", 2 * 64 * 9),
 )
 _OFFSETS = {}
 _total = 0
@@ -78,7 +80,8 @@ TABLE_SIZE = _total
 
 # Mixer weight sets (3 weights each).
 _WSETS = (("NZ", 64), ("ZF", 8), ("MG", 2 * 11), ("MT", 2),
-          ("EN", 8), ("EZ", 4), ("EM", 2 * 11), ("DC", 21))
+          ("EN", 8), ("EZ", 4), ("EM", 2 * 11), ("DC", 21),
+          ("MG4", 2 * 11 * 4 // 3 + 1), ("SG3", 2 * 64))  # version 2 only
 _WOFF = {}
 _total = 0
 for _name, _size in _WSETS:
@@ -168,6 +171,43 @@ class BitCoder(object):
             t[i1] = (p << 7) | (n + 1 if n < COUNT_LIMIT else n)
         return bit
 
+    def code4(self, i0, i1, i2, i3, wi, bit):
+        t = self.t
+        w = self.w
+        st = self.stretch
+        v0 = t[i0]
+        v1 = t[i1]
+        v2 = t[i2]
+        v3 = t[i3]
+        s0 = st[v0 >> 11]
+        s1 = st[v1 >> 11]
+        s2 = st[v2 >> 11]
+        s3 = st[v3 >> 11]
+        dot = (w[wi] * s0 + w[wi + 1] * s1 + w[wi + 2] * s2 + w[wi + 3] * s3) >> 16
+        if dot > 2047:
+            dot = 2047
+        elif dot < -2047:
+            dot = -2047
+        pr = self.squash[dot + 2048]
+        if self.decoding:
+            bit = self.dec_bit(pr)
+        else:
+            self.enc_bit(bit, pr)
+        err = ((bit << 12) - pr) * MIX_LR
+        w[wi] += (s0 * err) >> 14
+        w[wi + 1] += (s1 * err) >> 14
+        w[wi + 2] += (s2 * err) >> 14
+        w[wi + 3] += (s3 * err) >> 14
+        for i, v in ((i0, v0), (i1, v1), (i2, v2), (i3, v3)):
+            n = v & 127
+            p = v >> 7
+            if bit:
+                p += ((65535 - p) * RATE[n]) >> 16
+            else:
+                p -= (p * RATE[n]) >> 16
+            t[i] = (p << 7) | (n + 1 if n < COUNT_LIMIT else n)
+        return bit
+
     def code3(self, i0, i1, i2, wi, bit):
         t = self.t
         w = self.w
@@ -245,10 +285,14 @@ def _pred_bucket(num, den):
     return b if b < 8 else 8
 
 
-def code_scan(coder, info, blocks):
+def code_scan(coder, info, blocks, version=1):
     """Code (or, when decoding, fill in) ``blocks``: a flat list of 64-entry
     natural-order coefficient lists in MCU order, as ``huffman_decode`` makes.
-    ``info`` is the jpeg_format.ScanInfo of the scan."""
+    ``info`` is the jpeg_format.ScanInfo of the scan. Model version 2 adds a
+    context (position, non-zero count of the block) to the magnitude size
+    and two contexts (signs of the same coefficient in the blocks above and
+    to the left; signs of the coefficients above and left in this block) to
+    the sign of interior coefficients."""
     o = _OFFSETS
     NZ0, NZ1, NZ2 = o["NZ0"], o["NZ1"], o["NZ2"]
     ZF0, ZF1, ZF2 = o["ZF0"], o["ZF1"], o["ZF2"]
@@ -264,7 +308,11 @@ def code_scan(coder, info, blocks):
     code1 = coder.code1
     code2 = coder.code2
     code3 = coder.code3
+    code4 = coder.code4
     decoding = coder.decoding
+    v2 = version >= 2
+    MGN, SGA, SGB = o["MGN"], o["SGA"], o["SGB"]
+    WMG4, WSG3 = wo["MG4"], wo["SG3"]
 
     layout = info.block_layout()
     per_mcu = len(layout)
@@ -361,10 +409,19 @@ def code_scan(coder, info, blocks):
             g1 = MG1 + ((cc * 24 + kb) * 16 + ib) * 11
             g2 = MG2 + ((cc * 16 + (ak if ak < 15 else 15)) * 16 + (lk if lk < 15 else 15)) * 11
             u = 1
-            while u < 10:
-                if not code3(g0 + u, g1 + u, g2 + u, WMG + (cc * 11 + u) * 3, 1 if u < s else 0):
-                    break
-                u += 1
+            if v2:
+                g3 = MGN + ((cc * 64 + k) * 64 + (nz if nz < 63 else 63)) * 11
+                while u < 10:
+                    if not code4(g0 + u, g1 + u, g2 + u, g3 + u, WMG4 + (cc * 11 + u) * 4,
+                                 1 if u < s else 0):
+                        break
+                    u += 1
+            else:
+                while u < 10:
+                    if not code3(g0 + u, g1 + u, g2 + u, WMG + (cc * 11 + u) * 3,
+                                 1 if u < s else 0):
+                        break
+                    u += 1
             s = u
             a = 1
             for sh in range(s - 2, -1, -1):
@@ -372,7 +429,19 @@ def code_scan(coder, info, blocks):
                 a = (a << 1) | code2(MT0 + ((cc * 12 + s) * 12 + jj) * 10 + (mb if sh == s - 2 else 0),
                                      MT1 + ((cc * 64 + k) * 12 + s) * 12 + sh,
                                      WMT + cc * 3, (val >> sh) & 1 if val > 0 else ((-val) >> sh) & 1)
-            if code1(SG + cc * 64 + k, 1 if val < 0 else 0):
+            if v2:
+                sa = Ab[z] if Ab else 0
+                sl = Lb[z] if Lb else 0
+                su = blk[z - 8] if z >= 16 else 0
+                sf = blk[z - 1] if z & 7 > 1 else 0
+                sab = (0 if not sa else (1 if sa > 0 else 2)) * 3 + (0 if not sl else (1 if sl > 0 else 2))
+                suf = (0 if not su else (1 if su > 0 else 2)) * 3 + (0 if not sf else (1 if sf > 0 else 2))
+                ck = cc * 64 + k
+                neg = code3(SG + ck, SGA + ck * 9 + sab, SGB + ck * 9 + suf, WSG3 + ck * 3,
+                            1 if val < 0 else 0)
+            else:
+                neg = code1(SG + cc * 64 + k, 1 if val < 0 else 0)
+            if neg:
                 a = -a
             blk[z] = a
             nzpos.append(z)
