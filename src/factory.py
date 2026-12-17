@@ -24,14 +24,17 @@ Description:
 
 from bitio import read_varint, write_varint
 from cm_codec import ContextMixCodec
+from jpeg_codec import JpegCodec
 from raw_codec import RawCodec
+from tiff_transform import TiffOffsetsTransform
 from transforms import DeltaTransform, LaneSplitTransform
 
 
 # ---- Constants ---- #
 
-CODECS = {cls.codec_id: cls for cls in (RawCodec, ContextMixCodec)}
-TRANSFORMS = {cls.transform_id: cls for cls in (DeltaTransform, LaneSplitTransform)}
+CODECS = {cls.codec_id: cls for cls in (RawCodec, ContextMixCodec, JpegCodec)}
+TRANSFORMS = {cls.transform_id: cls for cls in (DeltaTransform, LaneSplitTransform,
+                                                TiffOffsetsTransform)}
 
 
 # ---- Classes ---- #
