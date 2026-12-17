@@ -20,8 +20,11 @@ Description:
 
 # ---- Imports ---- #
 
+import copy
 import math
 import struct
+from collections import Counter
+from operator import sub
 
 from cm_codec import AVG, BYTE, GRAD, ORDER, POS, WORD, ContextMixCodec
 from factory import Plan
@@ -34,6 +37,16 @@ from transforms import DeltaTransform, LaneSplitTransform
 # ---- Constants ---- #
 
 PROBE_BYTES = 4096  # payload bytes used to compare candidate plans
+
+# Probes code only PROBE_BYTES, which touches far fewer slots than a 2^22
+# table holds; building and freeing the full tables was half the probe time.
+# 2^18 slots per context ranks the sample plans the same as 2^22.
+PROBE_TABLE_BITS = 18
+
+# Bytes counted as text by _text_fraction: printable ASCII, tab/LF/CR and
+# bytes 0xC2..0xFF (UTF-8 lead bytes, Latin-1 letters).
+_TEXT_BYTES = frozenset([9, 10, 13]) | frozenset(range(32, 127)) | frozenset(range(0xC2, 256))
+_NON_TEXT = bytes(b for b in range(256) if b not in _TEXT_BYTES)
 
 
 # ---- Classes ---- #
@@ -93,17 +106,16 @@ def _entropy(counts, total):
 
 def _byte_entropy(buf):
     counts = [0] * 256
-    for b in buf:
-        counts[b] += 1
+    for b, c in Counter(buf).items():  # counted in C
+        counts[b] = c
     return _entropy(counts, len(buf)) if buf else 0.0
 
 
 def _text_fraction(buf):
-    good = 0
-    for b in buf:
-        if 32 <= b < 127 or b in (9, 10, 13) or b >= 0xC2:
-            good += 1
-    return good / len(buf) if buf else 0.0
+    if not buf:
+        return 0.0
+    good = len(bytes(buf).translate(None, _NON_TEXT))  # drops non-text bytes in C
+    return good / len(buf)
 
 
 def _tiff_info(buf):
@@ -141,11 +153,7 @@ def _best_stride(buf):
     d1 = None
     for s in candidates:
         a = sample[s:]
-        tot = 0
-        for x, y in zip(a, sample):
-            d = x - y
-            tot += d if d >= 0 else -d
-        m = tot / len(a)
+        m = sum(map(abs, map(sub, a, sample))) / len(a)  # same sum, loop in C
         if s == 1:
             d1 = m
         if best is None or m < best[1] - 1e-9:
@@ -255,12 +263,23 @@ def choose_plan(data, prof=None, log=None):
     probe = data[:prof.header_len + PROBE_BYTES]
     best = None
     for plan in plans:
-        size = len(plan.apply(probe))
+        size = len(_probe_version(plan).apply(probe))
         if log:
             log("probe %6d  %s" % (size, plan.describe()))
         if best is None or size < best[0]:
             best = (size, plan)
     return best[1]
+
+
+def _probe_version(plan):
+    """The plan with smaller codec tables, for scoring a short probe. The
+    returned plan is only used to rank candidates; the chosen plan itself
+    (full tables) is what gets stored and run on the whole file."""
+    codec = plan.codec
+    if getattr(codec, "table_bits", 0) > PROBE_TABLE_BITS:
+        codec = copy.copy(codec)
+        codec.table_bits = PROBE_TABLE_BITS
+    return Plan(codec, plan.transforms, plan.name)
 
 
 def fallback_plan():
