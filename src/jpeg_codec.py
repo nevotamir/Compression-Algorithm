@@ -37,10 +37,9 @@ Description:
 # ---- Imports ---- #
 
 from bitio import read_varint, write_varint
-from cm_codec import ContextMixCodec
+from cm_codec import ORDER, ContextMixCodec
 from codec_base import Codec
-from jpeg_format import (ScanInfo, destuff, huffman_decode, huffman_encode,
-                         parse_streams, stuff)
+from jpeg_format import destuff, huffman_decode, huffman_encode, parse_streams, stuff
 from jpeg_model import BitCoder, code_scan
 from rangecoder import BinaryDecoder, BinaryEncoder
 
@@ -50,9 +49,11 @@ from rangecoder import BinaryDecoder, BinaryEncoder
 
 # ---- Classes ---- #
 
-class _Cut(object):
-    __slots__ = ("index", "info", "start", "end", "blocks", "mcus", "ntail", "tail",
-                 "lone_ff")
+class ScanCut(object):
+    """One scan cut out of the input: where it was, its coefficients, and the
+    bits after its last complete MCU, kept as they are."""
+    __slots__ = ("index", "info", "start", "end", "blocks", "mcus", "tail_bit_count",
+                 "tail", "lone_ff")
 
 
 class JpegCodec(Codec):
@@ -61,8 +62,9 @@ class JpegCodec(Codec):
 
     def __init__(self, inner=None):
         # inner: ContextMixCodec for the bytes that are not JPEG scans
-        self.inner = inner if inner is not None else ContextMixCodec(
-            [[(0, 1)], [(0, 2)], [(0, 3)]])
+        if inner is None:
+            inner = ContextMixCodec([[(ORDER, 1)], [(ORDER, 2)], [(ORDER, 3)]])
+        self.inner = inner
 
     def write_params(self, out):
         self.inner.write_params(out)
@@ -80,57 +82,58 @@ class JpegCodec(Codec):
         data = bytes(data)
         cuts = _find_cuts(data)
         rest = _cut_out(data, cuts)
-        inner = self.inner.encode(rest)
+        inner_payload = self.inner.encode(rest)
         out = bytearray()
         write_varint(out, len(rest))
-        write_varint(out, len(inner))
-        out += inner
+        write_varint(out, len(inner_payload))
+        out += inner_payload
         write_varint(out, len(cuts))
         for cut in cuts:
             write_varint(out, cut.index)
             write_varint(out, cut.mcus)
-            write_varint(out, cut.ntail)
-            out += cut.tail.to_bytes((cut.ntail + 7) >> 3, "big")
+            write_varint(out, cut.tail_bit_count)
+            out += cut.tail.to_bytes((cut.tail_bit_count + 7) >> 3, "big")
             out.append(1 if cut.lone_ff else 0)
         if cuts:
-            enc = BinaryEncoder()
-            coder = BitCoder(enc=enc)
+            encoder = BinaryEncoder()
+            coder = BitCoder(encoder=encoder)
             for cut in cuts:
                 code_scan(coder, cut.info, cut.blocks, self.model_version)
-            out += enc.finish()
+            out += encoder.finish()
         return bytes(out)
 
     # ---- decoding ----------------------------------------------------------
     def decode(self, payload, n):
-        rest_len, pos = read_varint(payload, 0)
-        inner_len, pos = read_varint(payload, pos)
-        rest = self.inner.decode(payload[pos:pos + inner_len], rest_len)
-        pos += inner_len
-        ncuts, pos = read_varint(payload, pos)
-        if not ncuts:
+        rest_length, pos = read_varint(payload, 0)
+        inner_length, pos = read_varint(payload, pos)
+        rest = self.inner.decode(payload[pos:pos + inner_length], rest_length)
+        pos += inner_length
+        cut_count, pos = read_varint(payload, pos)
+        if not cut_count:
             return rest
         infos = parse_streams(rest)
         cuts = []
-        for _ in range(ncuts):
+        for _ in range(cut_count):
             index, pos = read_varint(payload, pos)
             mcus, pos = read_varint(payload, pos)
-            ntail, pos = read_varint(payload, pos)
-            nb = (ntail + 7) >> 3
-            tail = int.from_bytes(payload[pos:pos + nb], "big")
-            pos += nb
-            lone = payload[pos]
+            tail_bit_count, pos = read_varint(payload, pos)
+            tail_byte_count = (tail_bit_count + 7) >> 3
+            tail = int.from_bytes(payload[pos:pos + tail_byte_count], "big")
+            pos += tail_byte_count
+            lone_ff = payload[pos]
             pos += 1
             info = infos[index]
             blocks = [[0] * 64 for _ in range(mcus * len(info.block_layout()))]
-            cuts.append((info, blocks, ntail, tail, lone))
-        coder = BitCoder(dec=BinaryDecoder(payload, pos))
+            cuts.append((info, blocks, tail_bit_count, tail, lone_ff))
+        coder = BitCoder(decoder=BinaryDecoder(payload, pos))
         for info, blocks, _, _, _ in cuts:
             code_scan(coder, info, blocks, self.model_version)
         out = bytearray()
         last = 0
-        for info, blocks, ntail, tail, lone in cuts:
+        for info, blocks, tail_bit_count, tail, lone_ff in cuts:
+            # In the rest, every cut scan is an empty span at info.start.
             out += rest[last:info.start]
-            out += _rebuild_scan(blocks, info, ntail, tail, lone)
+            out += _rebuild_scan(blocks, info, tail_bit_count, tail, lone_ff)
             last = info.start
         out += rest[last:]
         return bytes(out)
@@ -149,16 +152,19 @@ class JpegCodec2(JpegCodec):
 
 # ---- Functions ---- #
 
-def _rebuild_scan(blocks, info, ntail, tail, lone):
-    coded, nbits = huffman_encode(blocks, info)
-    value = int.from_bytes(coded, "big") >> (len(coded) * 8 - nbits) if nbits else 0
-    value = (value << ntail) | tail
-    total = nbits + ntail
-    seg = stuff(value.to_bytes(total >> 3, "big"))
-    return seg + b"\xff" if lone else seg
+def _rebuild_scan(blocks, info, tail_bit_count, tail, lone_ff):
+    """The original bytes of a cut scan: Huffman-coded blocks, then the tail
+    bits, byte-stuffed, plus the lone 0xFF if there was one."""
+    coded, bit_count = huffman_encode(blocks, info)
+    value = int.from_bytes(coded, "big") >> (len(coded) * 8 - bit_count) if bit_count else 0
+    value = (value << tail_bit_count) | tail
+    total_bits = bit_count + tail_bit_count
+    segment = stuff(value.to_bytes(total_bits >> 3, "big"))
+    return segment + b"\xff" if lone_ff else segment
 
 
 def _cut_out(data, cuts):
+    """``data`` without the byte ranges of ``cuts``."""
     out = bytearray()
     last = 0
     for cut in cuts:
@@ -170,42 +176,43 @@ def _cut_out(data, cuts):
 
 def _prepare(data, info):
     """Decode one scan of ``data`` and check the exact round trip.
-    Returns a _Cut (without index) or None."""
-    seg = data[info.start:info.end]
-    lone = seg.endswith(b"\xff")
-    if lone:
-        seg = seg[:-1]
-    if b"\xff" in seg.replace(b"\xff\x00", b""):
-        return None
-    bits = destuff(seg)
-    nbits = len(bits) * 8
-    blocks, mcus, used = huffman_decode(bits, nbits, info)
+    Returns a ScanCut (without index and info) or None."""
+    segment = data[info.start:info.end]
+    lone_ff = segment.endswith(b"\xff")
+    if lone_ff:
+        segment = segment[:-1]
+    if b"\xff" in segment.replace(b"\xff\x00", b""):
+        return None  # a marker inside the scan (e.g. RSTn): not supported
+    bits = destuff(segment)
+    bit_count = len(bits) * 8
+    blocks, mcus, used = huffman_decode(bits, bit_count, info)
     if not mcus:
         return None
     try:
-        coded, cbits = huffman_encode(blocks, info)
+        coded, coded_bit_count = huffman_encode(blocks, info)
     except KeyError:
-        return None
-    if cbits != used:
+        return None  # a symbol the Huffman table cannot code
+    if coded_bit_count != used:
         return None
     whole = int.from_bytes(bits, "big")
-    if (int.from_bytes(coded, "big") >> (len(coded) * 8 - used)) != whole >> (nbits - used):
+    if (int.from_bytes(coded, "big") >> (len(coded) * 8 - used)) != whole >> (bit_count - used):
         return None
-    cut = _Cut()
+    cut = ScanCut()
     cut.start = info.start
     cut.end = info.end
     cut.blocks = blocks
     cut.mcus = mcus
-    cut.ntail = nbits - used
-    cut.tail = whole & ((1 << cut.ntail) - 1)
-    cut.lone_ff = lone
+    cut.tail_bit_count = bit_count - used
+    cut.tail = whole & ((1 << cut.tail_bit_count) - 1)
+    cut.lone_ff = lone_ff
     return cut
 
 
 def _find_cuts(data):
     """Scans of ``data`` to recompress, each verified to round-trip. The
     tables are taken from the data with the scans removed, exactly as the
-    decoder will see them."""
+    decoder will see them. Scans that fail are dropped and the rest is
+    checked again, until every remaining scan works (or none is left)."""
     try:
         infos = parse_streams(data)
     except (ValueError, IndexError):
@@ -214,45 +221,40 @@ def _find_cuts(data):
     for _ in range(len(infos) + 1):
         if not chosen:
             return []
-        spans = [(infos[i].start, infos[i].end) for i in chosen]
         rest = bytearray()
         last = 0
-        expected = {}
+        expected_start = {}  # where each cut scan will sit in the rest
         removed = 0
-        for i, (s, e) in zip(chosen, spans):
-            rest += data[last:s]
-            last = e
-            expected[i] = s - removed
-            removed += e - s
+        for i in chosen:
+            start, end = infos[i].start, infos[i].end
+            rest += data[last:start]
+            last = end
+            expected_start[i] = start - removed
+            removed += end - start
         rest += data[last:]
         try:
-            rinfos = parse_streams(bytes(rest))
+            rest_infos = parse_streams(bytes(rest))
         except (ValueError, IndexError):
             return []
-        if len(rinfos) != len(infos):
+        if len(rest_infos) != len(infos):
             return []
         cuts = []
         failed = []
         for i in chosen:
-            rinfo = rinfos[i]
-            if rinfo.start != expected[i] or rinfo.end != rinfo.start:
+            rest_info = rest_infos[i]
+            if rest_info.start != expected_start[i] or rest_info.end != rest_info.start:
                 failed.append(i)
                 continue
-            orig = infos[i]
             # decode the original bytes with the tables seen in the rest
-            rinfo_on_data = _with_span(rinfo, orig.start, orig.end)
-            cut = _prepare(data, rinfo_on_data)
+            original = infos[i]
+            cut = _prepare(data, rest_info.with_span(original.start, original.end))
             if cut is None:
                 failed.append(i)
                 continue
             cut.index = i
-            cut.info = rinfo
+            cut.info = rest_info
             cuts.append(cut)
         if not failed:
             return cuts
         chosen = [i for i in chosen if i not in failed]
     return []
-
-
-def _with_span(info, start, end):
-    return ScanInfo(start, end, info.comps, info.mcu_x, info.mcu_y)
