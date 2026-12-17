@@ -24,9 +24,20 @@ Description:
       (AVG, w)    (W + N) // 2 for an image of width w
     The analyzer chooses the context list per file; the list is stored in the
     header, so the decoder builds the same model.
+
+    Speed: the steps above are not run as a generic loop. For the chosen
+    context list, build_kernel writes the Python source of one function with
+    the loops over contexts and over the 8 bits of a byte unrolled and the
+    context hashes and arithmetic coder inlined, and compiles it with exec at
+    run time (nothing is cached on disk). Counter tables are compact
+    array('i') buffers instead of lists. Output is bit-identical to the
+    straightforward loop kept in tests/test_cm_kernel.py.
 """
 
 # ---- Imports ---- #
+
+from array import array
+from itertools import chain, repeat
 
 from bitio import read_varint, write_varint
 from codec_base import Codec
@@ -113,108 +124,27 @@ class ContextMixCodec(Codec):
         self._run(hist, n, None, dec)
         return bytes(hist)
 
-    def _context_hashes(self, hist, i, word):
-        """One 64-bit hash per context for the byte at position i."""
-        hs = []
-        for ci, ctx in enumerate(self.contexts):
-            h = (ci + 1) * 0x2545F4914F6CDD1D
-            for kind, arg in ctx:
-                if kind == ORDER:
-                    lo = i - arg
-                    if lo < 0:
-                        lo = 0
-                    v = int.from_bytes(hist[lo:i], "little") + (1 << (8 * (i - lo)))
-                elif kind == BYTE:
-                    v = hist[i - arg] if i >= arg else 256
-                elif kind == POS:
-                    v = i % arg
-                elif kind == WORD:
-                    v = word
-                elif kind == GRAD or kind == AVG:
-                    w_ = hist[i - 1] if i >= 1 else 0
-                    n_ = hist[i - arg] if i >= arg else w_
-                    if kind == AVG:
-                        v = (w_ + n_) >> 1
-                    else:
-                        nw = hist[i - arg - 1] if i > arg else n_
-                        v = w_ + n_ - nw
-                        v = 0 if v < 0 else (255 if v > 255 else v)
-                else:
-                    raise ValueError("unknown context atom %d" % kind)
-                h = ((h ^ v) * HASH_MUL + kind) & MASK64
-            hs.append((h >> 20) ^ (h >> 41))
-        return hs
-
     def _run(self, hist, n, enc, dec):
+        """Code (enc) or decode (dec) n bytes through a generated kernel."""
         nc = len(self.contexts)
         mask = (1 << self.table_bits) - 1
-        limit = self.limit
-        lr = self.lr
-        tables = [[2048 << 10] * (mask + 1) for _ in range(nc)]
+        # Each slot: 16-bit probability << 6 | 6-bit update count.
+        tables = [array('i', [2048 << 10]) * (mask + 1) for _ in range(nc)]
         weights = [[(1 << 16) * 3 // 10] * nc for _ in range(256)]
         stretch, squash = logistic_tables()
-        rate = RATE
-        krange = range(nc)
-        idxs = [0] * nc
-        sts = [0] * nc
-        word = 0
-        has_word = any(k == WORD for c in self.contexts for k, _ in c)
-        encoding = enc is not None
-        if encoding:
-            encode_bit = enc.encode
+        # Per-c0 part of the slot index, already masked:
+        # (h + c0 * K) & mask == ((h & mask) + ((c0 * K) & mask)) & mask.
+        cmul = [(c0 * 0x9E3779B1) & mask for c0 in range(256)]
+        # Counter count after one more update, as an increment (0 or 1).
+        inc = [1 if cnt < self.limit else 0 for cnt in range(64)]
+        kernel = build_kernel(self.contexts, enc is not None)
+        args = (hist, n, tables, weights, stretch, squash, cmul, RATE, inc,
+                self.lr, mask)
+        if enc is not None:
+            x1, x2 = kernel(*args, enc.x1, enc.x2, enc.out)
+            enc.x1, enc.x2 = x1, x2
         else:
-            decode_bit = dec.decode
-
-        for i in range(n):
-            hs = self._context_hashes(hist, i, word)
-            c0 = 1
-            byte = hist[i] if encoding else 0
-            for j in range(7, -1, -1):
-                ws = weights[c0]
-                cmul = c0 * 0x9E3779B1
-                dot = 0
-                for k in krange:
-                    idx = (hs[k] + cmul) & mask
-                    idxs[k] = idx
-                    st = stretch[tables[k][idx] >> 10]
-                    sts[k] = st
-                    dot += ws[k] * st
-                dot >>= 16
-                if dot > 2047:
-                    dot = 2047
-                elif dot < -2047:
-                    dot = -2047
-                pr = squash[dot + 2048]
-                if encoding:
-                    bit = (byte >> j) & 1
-                    encode_bit(bit, pr)
-                else:
-                    bit = decode_bit(pr)
-                # learn
-                err = ((bit << 12) - pr) * lr
-                target = 65535 if bit else 0
-                for k in krange:
-                    ws[k] += (sts[k] * err) >> 14
-                    t = tables[k]
-                    idx = idxs[k]
-                    v = t[idx]
-                    cnt = v & 63
-                    p = v >> 6
-                    p += ((target - p) * rate[cnt]) >> 16
-                    if cnt < limit:
-                        cnt += 1
-                    t[idx] = (p << 6) | cnt
-                c0 = (c0 << 1) | bit
-            byte = c0 & 0xFF
-            if not encoding:
-                hist[i] = byte
-            if has_word:
-                if 65 <= byte <= 90:
-                    byte += 32
-                if 97 <= byte <= 122:
-                    word = (word * 263 + byte) & 0xFFFFFFFF
-                else:
-                    word = 0
+            kernel(*args, dec.x, dec.buf, dec.pos)
 
 
 # ---- Functions ---- #
@@ -254,3 +184,138 @@ def logistic_tables():
     if not _TABLE_CACHE:
         _TABLE_CACHE.extend([build_stretch_table(), build_squash_table()])
     return _TABLE_CACHE[0], _TABLE_CACHE[1]
+
+
+def _atom_code(kind, arg):
+    """Statements that leave the value of one context atom in `v` (the value
+    for the byte at position i). Same semantics as the reference model."""
+    if kind == ORDER:
+        if arg == 0:
+            return ["v = 1"]
+        if arg == 1:
+            return ["v = hist[i - 1] + 256 if i else 1"]
+        # The previous `arg` bytes as a little-endian number plus a length
+        # marker; near the start only the bytes that exist are used.
+        return ["if i >= %d:" % arg,
+                "    v = int.from_bytes(hist[i - %d:i], 'little') + %d" % (arg, 1 << (8 * arg)),
+                "else:",
+                "    v = int.from_bytes(hist[0:i], 'little') + (1 << (8 * i))"]
+    if kind == BYTE:
+        if arg == 0:
+            return ["v = hist[i]"]
+        return ["v = hist[i - %d] if i >= %d else 256" % (arg, arg)]
+    if kind == POS:
+        return ["v = i %% %d" % arg]
+    if kind == WORD:
+        return ["v = word"]
+    if kind == GRAD or kind == AVG:
+        lines = ["w_ = hist[i - 1] if i >= 1 else 0",
+                 "n_ = hist[i - %d] if i >= %d else w_" % (arg, arg)]
+        if kind == AVG:
+            return lines + ["v = (w_ + n_) >> 1"]
+        return lines + ["nw = hist[i - %d] if i > %d else n_" % (arg + 1, arg),
+                        "v = w_ + n_ - nw",
+                        "v = 0 if v < 0 else (255 if v > 255 else v)"]
+    raise ValueError("unknown context atom %d" % kind)
+
+
+def _bit_code(nc, j, encoding):
+    """Statements that model and code bit j (7 = most significant) of the
+    current byte, then update every counter and mixer weight."""
+    ks = range(nc)
+    L = ["ws = weights[c0]",
+         "cm = cmul[c0]"]
+    for k in ks:
+        L += ["i%d = (H%d + cm) & mask" % (k, k),
+              "v%d = t%d[i%d]" % (k, k, k),
+              "s%d = stretch[v%d >> 10]" % (k, k)]
+    L += ["dot = (%s) >> 16" % " + ".join("ws[%d] * s%d" % (k, k) for k in ks),
+          "if dot > 2047:",
+          "    dot = 2047",
+          "elif dot < -2047:",
+          "    dot = -2047",
+          "pr = squash[dot + 2048]",
+          "xmid = x1 + ((x2 - x1) >> 12) * pr"]
+    L.append("if byte & %d:" % (1 << j) if encoding else "if x <= xmid:")
+
+    def learn(bit):
+        out = ["x2 = xmid" if bit else "x1 = xmid + 1",
+               "err = %s * lr" % ("(4096 - pr)" if bit else "-pr")]
+        for k in ks:
+            out.append("ws[%d] += (s%d * err) >> 14" % (k, k))
+        for k in ks:
+            p = "(v%d >> 6)" % k
+            delta = ("(65535 - %s)" % p) if bit else ("-%s" % p)
+            out += ["c = v%d & 63" % k,
+                    "t%d[i%d] = v%d + (((%s * rate[c]) >> 16) << 6) + inc[c]"
+                    % (k, k, k, delta)]
+        out.append("c0 += c0 + 1" if bit else "c0 += c0")
+        return ["    " + s for s in out]
+
+    L += learn(1) + ["else:"] + learn(0)
+    L += ["while (x1 ^ x2) < 16777216:",
+          "    x1 = (x1 << 8) & 4294967295",
+          "    x2 = ((x2 << 8) & 4294967295) | 255"]
+    if encoding:
+        # x2 >> 24 of the pre-shift value, as BinaryEncoder.encode does.
+        L.insert(len(L) - 2, "    out_append(x2 >> 24)")
+    else:
+        L.append("    x = ((x << 8) & 4294967295) | next_byte()")
+    return L
+
+
+def kernel_source(contexts, encoding):
+    """Python source of a coder specialised to one context list.
+
+    The generic model loops over contexts and bits and calls the arithmetic
+    coder once per bit; in CPython those loops, calls and list lookups cost
+    more than the arithmetic itself. The generated function does the same
+    computation with every loop over contexts and over the 8 bits of a byte
+    unrolled, the context hashes inlined and the arithmetic coder inlined,
+    so encoder and decoder still produce bit-identical results."""
+    nc = len(contexts)
+    has_word = any(k == WORD for c in contexts for k, _ in c)
+    head = ("def kernel(hist, n, tables, weights, stretch, squash, cmul, rate, "
+            "inc, lr, mask, %s):" % ("x1, x2, out" if encoding else "x, buf, pos"))
+    L = []
+    for k in range(nc):
+        L.append("t%d = tables[%d]" % (k, k))
+    if encoding:
+        L.append("out_append = out.append")
+    else:
+        L += ["x1 = 0", "x2 = 4294967295",
+              "next_byte = chain(buf[pos:], repeat(255)).__next__"]
+    L += ["word = 0", "for i in range(n):"]
+    body = []
+    for ci, ctx in enumerate(contexts):
+        h = (ci + 1) * 0x2545F4914F6CDD1D
+        body.append("h = %d" % h)
+        for kind, arg in ctx:
+            body += _atom_code(kind, arg)
+            body.append("h = ((h ^ v) * %d + %d) & %d" % (HASH_MUL, kind, MASK64))
+        body.append("H%d = ((h >> 20) ^ (h >> 41)) & mask" % ci)
+    if encoding:
+        body.append("byte = hist[i]")
+    body.append("c0 = 1")
+    for j in range(7, -1, -1):
+        body += _bit_code(nc, j, encoding)
+    body.append("byte = c0 & 255")
+    if not encoding:
+        body.append("hist[i] = byte")
+    if has_word:
+        body += ["if 65 <= byte <= 90:",
+                 "    byte += 32",
+                 "if 97 <= byte <= 122:",
+                 "    word = (word * 263 + byte) & 4294967295",
+                 "else:",
+                 "    word = 0"]
+    L += ["    " + s for s in body]
+    L.append("return (x1, x2)" if encoding else "return None")
+    return "\n".join([head] + ["    " + s for s in L]) + "\n"
+
+
+def build_kernel(contexts, encoding):
+    """Compiles kernel_source at run time and returns the kernel function."""
+    namespace = {"chain": chain, "repeat": repeat}
+    exec(compile(kernel_source(contexts, encoding), "<cm-kernel>", "exec"), namespace)
+    return namespace["kernel"]

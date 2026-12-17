@@ -19,7 +19,8 @@ Description:
               Plan.apply              (the chosen plan on the whole file)
                 DeltaTransform.forward
                 ContextMixCodec.encode
-                  ContextMixCodec._context_hashes   (only with fine=True)
+                  build_kernel   (only with fine=True: generating and
+                                  compiling the specialised CM kernel)
               pack
 
     Instrumentation only patches functions while the profile runs and always
@@ -40,7 +41,7 @@ import analysis  # noqa: E402
 import decode as decode_mod  # noqa: E402
 import encode as encode_mod  # noqa: E402
 import factory  # noqa: E402
-from cm_codec import ContextMixCodec  # noqa: E402
+import cm_codec  # noqa: E402
 
 
 # ---- Constants ---- #
@@ -181,10 +182,9 @@ def _instrument(tree, fine):
             if meth in cls.__dict__:
                 p.set(cls, meth, w("%s.%s" % (cls.__name__, meth), cls.__dict__[meth]))
     if fine:
-        # called once per byte: adds ~1 us per call of timer overhead
-        name = "ContextMixCodec._context_hashes"
-        p.set(ContextMixCodec, "_context_hashes",
-              w(name, ContextMixCodec.__dict__["_context_hashes"]))
+        # The context hashes are inlined into the generated kernel, so the
+        # finest separate stage left is building (generating + compiling) it.
+        p.set(cm_codec, "build_kernel", w("build_kernel", cm_codec.build_kernel))
     return p
 
 
