@@ -20,7 +20,7 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "src"))
 
-from analysis import analyze  # noqa: E402
+from analysis import PROBE_TABLE_BITS, _probe_version, analyze, choose_plan  # noqa: E402
 from cm_codec import AVG, BYTE, GRAD, ORDER, POS, WORD, ContextMixCodec  # noqa: E402
 from decode import decode  # noqa: E402
 from encode import encode  # noqa: E402
@@ -126,6 +126,20 @@ class Components(unittest.TestCase):
         out = subprocess.run([sys.executable, "-c", code], input=enc,
                              stdout=subprocess.PIPE, check=True).stdout
         self.assertEqual(out, data)
+
+
+class PlanChoice(unittest.TestCase):
+    def test_probe_version_keeps_chosen_plan_intact(self):
+        """Probes run with small tables, but the plan that is returned (and
+        stored in the header) keeps the full-size tables."""
+        data = bytes(range(256)) * 40
+        plan = choose_plan(data)
+        full_bits = getattr(plan.codec, "table_bits", None)
+        probe = _probe_version(plan)
+        self.assertIsNot(probe.codec, plan.codec)
+        self.assertEqual(probe.codec.table_bits, PROBE_TABLE_BITS)
+        self.assertEqual(plan.codec.table_bits, full_bits)
+        self.assertGreater(full_bits, PROBE_TABLE_BITS)
 
 
 class Samples(unittest.TestCase):
