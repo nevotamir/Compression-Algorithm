@@ -28,7 +28,7 @@ from operator import sub
 
 from cm_codec import ORDER, POS, ContextMixCodec
 from factory import Plan
-from presets import image_plan, jpeg_plan, tree_text_plan, words_plan
+from presets import image_plan, jpeg_plan, tree_text_plan, tree_words_plan, words_plan
 from raw_codec import RawCodec
 from transforms import DeltaTransform, LaneSplitTransform
 
@@ -230,7 +230,7 @@ def candidate_plans(prof):
         plans.append(tree_text_plan(2 if prof.english else 0))
     elif prof.kind == "words":
         w = prof.word_size
-        plans.append(words_plan(w))
+        plans.append(tree_words_plan(w))
         plans.append(Plan(cm([[(POS, w)], [(POS, w), (ORDER, 1)], [(POS, w), (ORDER, 2)]]),
                           [LaneSplitTransform(w, h)], name="words-lanes"))
     elif prof.kind == "image8":

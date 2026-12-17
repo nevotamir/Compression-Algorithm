@@ -57,9 +57,19 @@ def tree_text_plan(primer=2):
     ind = (INDIRECT << 6) | (INDIRECT << 8)
     return Plan(TreeContextMixCodec([[(ORDER, 1)], [(ORDER, 2)], [(ORDER, 3)],
                                      [(ORDER, 4)], [(WORD, 0)]],
-                                    lr=9, apm_rate=0, match_min=5, primer=primer,
+                                    lr=5, apm_rate=0, match_min=5, primer=primer,
                                     mix2=1, ind=ind, skip=60),
                 name="text-tree")
+
+
+def tree_words_plan(w):
+    # 16-bit records through the Huffman-tree codec: same contexts as
+    # words_plan, plus a mixer weight set chosen by the previous byte and
+    # faster-adapting counters (limit 15). About 30% faster than words_plan.
+    return Plan(TreeContextMixCodec([[(POS, w), (BYTE, 1)], [(POS, w), (ORDER, w)],
+                                     [(POS, w), (MEAN, w + (32 << 8))]],
+                                    limits=15, lr=6, apm_rate=7, mix2=1),
+                name="words-tree")
 
 
 def words_plan(w):
@@ -84,5 +94,5 @@ def jpeg_plan(h, tiff):
 
 
 PRESET_PLANS = [text_plan(), words_plan(2), image_plan(512), jpeg_plan(0, True),
-                tree_text_plan(2), tree_text_plan(0)]
+                tree_text_plan(2), tree_text_plan(0), tree_words_plan(2)]
 PRESET_BLOBS = [plan_bytes(p) for p in PRESET_PLANS]
