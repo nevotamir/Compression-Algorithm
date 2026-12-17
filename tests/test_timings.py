@@ -76,8 +76,9 @@ class ProfilerSelfTest(unittest.TestCase):
         self.assertEqual(before, (encode_mod.encode, decode_mod.decode, encode_mod.choose_plan))
         names = [row[1] for row in prof.enc_tree.rows()]
         self.assertIn("choose_plan", names)
-        self.assertIn("build_kernel", names)
-        self.assertIn("ContextMixCodec.decode", [row[1] for row in prof.dec_tree.rows()])
+        # Text goes through the tree codec (tree_cm.py).
+        self.assertIn("build_tree_kernel", names)
+        self.assertIn("TreeContextMixCodec.decode", [row[1] for row in prof.dec_tree.rows()])
 
 
 # ---- Functions ---- #

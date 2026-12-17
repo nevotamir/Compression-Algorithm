@@ -33,12 +33,14 @@ from jpeg_codec import JpegCodec
 from mat_template import read_diffs, write_diffs
 from raw_codec import RawCodec
 from tiff_transform import TiffOffsetsTransform
+from tree_cm import TreeContextMixCodec
 from transforms import DeltaTransform, LaneSplitTransform
 
 
 # ---- Constants ---- #
 
-CODECS = {cls.codec_id: cls for cls in (RawCodec, ContextMixCodec, JpegCodec)}
+CODECS = {cls.codec_id: cls for cls in (RawCodec, ContextMixCodec, JpegCodec,
+                                         TreeContextMixCodec)}
 TRANSFORMS = {cls.transform_id: cls for cls in (DeltaTransform, LaneSplitTransform,
                                                 TiffOffsetsTransform)}
 

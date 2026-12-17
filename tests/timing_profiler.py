@@ -20,7 +20,8 @@ Description:
                 DeltaTransform.forward
                 ContextMixCodec.encode
                   build_kernel   (only with fine=True: generating and
-                                  compiling the specialised CM kernel)
+                                  compiling the specialised CM kernel;
+                                  build_tree_kernel for the tree codec)
               pack
 
     Instrumentation only patches functions while the profile runs and always
@@ -42,6 +43,7 @@ import decode as decode_mod  # noqa: E402
 import encode as encode_mod  # noqa: E402
 import factory  # noqa: E402
 import cm_codec  # noqa: E402
+import tree_cm  # noqa: E402
 
 
 # ---- Constants ---- #
@@ -185,6 +187,8 @@ def _instrument(tree, fine):
         # The context hashes are inlined into the generated kernel, so the
         # finest separate stage left is building (generating + compiling) it.
         p.set(cm_codec, "build_kernel", w("build_kernel", cm_codec.build_kernel))
+        p.set(tree_cm, "build_tree_kernel",
+              w("build_tree_kernel", tree_cm.build_tree_kernel))
     return p
 
 

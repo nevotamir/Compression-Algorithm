@@ -28,7 +28,7 @@ from operator import sub
 
 from cm_codec import ORDER, POS, ContextMixCodec
 from factory import Plan
-from presets import image_plan, jpeg_plan, text_plan, words_plan
+from presets import image_plan, jpeg_plan, tree_text_plan, tree_words_plan, words_plan
 from raw_codec import RawCodec
 from transforms import DeltaTransform, LaneSplitTransform
 
@@ -47,6 +47,10 @@ PROBE_TABLE_BITS = 18
 _TEXT_BYTES = frozenset([9, 10, 13]) | frozenset(range(32, 127)) | frozenset(range(0xC2, 256))
 _NON_TEXT = bytes(b for b in range(256) if b not in _TEXT_BYTES)
 
+# Very common English words; text where they are frequent gets the English
+# / wiki primer (primer.py).
+_ENGLISH_WORDS = (b" the ", b" of ", b" and ", b" in ", b" is ", b" to ")
+
 
 # ---- Classes ---- #
 
@@ -59,6 +63,7 @@ class Profile(object):
         self.width = 0          # image width in bytes (image8)
         self.word_size = 0      # record size (words)
         self.tiff = False       # payload is a TIFF file
+        self.english = False    # text with common English words (use the primer)
         self.notes = []
 
     def __repr__(self):
@@ -186,6 +191,8 @@ def analyze(data):
 
     if _text_fraction(payload[:16384]) > 0.97:
         prof.kind = "text"
+        sample = payload[:16384].lower()
+        prof.english = sum(sample.count(w) for w in _ENGLISH_WORDS) * 400 >= len(sample)
         return prof
 
     sample = payload[:16384]
@@ -220,10 +227,10 @@ def candidate_plans(prof):
     cm = ContextMixCodec
     plans = []
     if prof.kind == "text":
-        plans.append(text_plan())
+        plans.append(tree_text_plan(2 if prof.english else 0))
     elif prof.kind == "words":
         w = prof.word_size
-        plans.append(words_plan(w))
+        plans.append(tree_words_plan(w))
         plans.append(Plan(cm([[(POS, w)], [(POS, w), (ORDER, 1)], [(POS, w), (ORDER, 2)]]),
                           [LaneSplitTransform(w, h)], name="words-lanes"))
     elif prof.kind == "image8":
