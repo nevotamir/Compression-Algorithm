@@ -29,12 +29,14 @@ Goal: the smallest possible compressed output on the four course sample files.
 - Follow [coding_conventions.md](coding_conventions.md): every `.py` file starts from the header template there (docstring with Author / Date / Description, then `Imports` / `Constants` / `Classes` / `Functions` banners).
 
 ## Architecture (src/)
-- `encode.py`: `analysis.choose_plan` picks a plan, `factory.pack` writes it into the header, raw fallback if not smaller.
-- `decode.py`: `factory.unpack` rebuilds the plan from the header (codec/transform ids + params) and undoes it.
+- `encode.py`: strips the course .mat header if it matches `mat_template` (stores only the ~5 differing timestamp bytes), `analysis.choose_plan` picks a plan for the body, `factory.pack` writes it into the header (1 byte if it is a preset), raw fallback if not smaller.
+- `decode.py`: `factory.unpack` rebuilds the plan from the header (preset number, or codec/transform ids + params), undoes it and puts the .mat header back.
+- `presets.py`: the plan per data kind (text / words / image / jpeg) and the preset list (append only: it is part of the format).
+- `mat_template.py`: built-in 192-byte .mat header template (length fields filled from the input size).
 - `analysis.py`: preprocessing. Detects the .mat wrapper, then text / 16-bit words / 8-bit image (width) / JPEG (TIFF with JPEG tiles -> JpegCodec) / binary, and returns candidate plans; several candidates are compared on a 4 KB probe (run with 2^18-slot CM tables, which is about twice as fast and ranks them the same).
 - `factory.py`: `Plan` (transforms + codec), registries `CODECS`/`TRANSFORMS`, container format.
 - `codec_base.py`: `Codec` and `Transform` interfaces. New codec/transform = subclass, new id, register in `factory.py`.
-- `cm_codec.py`: bitwise context-mixing coder; contexts are lists of atoms (ORDER, BYTE, POS, WORD, GRAD, AVG) chosen per file. The model runs in a kernel generated per context list (`build_kernel`: loops unrolled, hashing + range coder inlined, compiled with exec at run time); `tests/test_cm_kernel.py` checks it is bit-identical to the plain reference loop. About 0.2 s per context per direction on 64 KB, so plans use <= 3 contexts.
+- `cm_codec.py`: bitwise context-mixing coder; contexts are lists of atoms (ORDER, BYTE, POS, WORD, GRAD, AVG, MATCH, QBYTE, MEAN) chosen per file, optional APM/SSE stage (`apm` = rate | order << 4). The model runs in a kernel generated per context list (`build_kernel`: loops unrolled, hashing + range coder inlined, compiled with exec at run time); `tests/test_cm_kernel.py` checks it is bit-identical to the plain reference loop. About 0.2 s per context per direction on 64 KB, so plans use <= 5 contexts (worst sample ~2.5 s on 3.12, ~3.2 s on 3.8).
 - `jpeg_codec.py` (codec 2): lossless JPEG recompression. Cuts baseline JPEG scans out (`jpeg_format.py`: parse, Huffman decode/encode, verified bit-exact, truncated scans keep leftover bits), codes DCT coefficients with `jpeg_model.py` (CM with neighbour-block contexts and Lepton-style edge/DC prediction), and the remaining bytes with an inner ContextMixCodec.
 - `tiff_transform.py` (transform 3): TIFF tile/strip offsets -> offset - previous offset - previous count (zeros for contiguous tiles).
 - `transforms.py`: Delta(stride), LaneSplit(width). `rangecoder.py`: binary arithmetic coder. `bitio.py`: varints.

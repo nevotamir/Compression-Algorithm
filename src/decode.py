@@ -17,6 +17,8 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from factory import unpack  # noqa: E402
+from mat_template import HEADER_LEN, restore  # noqa: E402
+from presets import PRESET_BLOBS  # noqa: E402
 
 
 # ---- Constants ---- #
@@ -31,5 +33,7 @@ def decode(encoded):
     encoded = bytes(encoded)
     if not encoded:
         return b""
-    plan, n, payload = unpack(encoded)
-    return plan.undo(payload, n)
+    plan, n, payload, diffs = unpack(encoded, PRESET_BLOBS)
+    if diffs is None:
+        return plan.undo(payload, n)
+    return restore(diffs, plan.undo(payload, n - HEADER_LEN))

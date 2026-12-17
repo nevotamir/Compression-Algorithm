@@ -43,7 +43,7 @@ class JpegRoundTrip(unittest.TestCase):
     def codec_roundtrip(self, data):
         plan = Plan(JpegCodec())
         packed = pack(plan, len(data), plan.apply(data))
-        plan2, n, payload = unpack(packed)
+        plan2, n, payload, _ = unpack(packed)
         self.assertEqual(plan2.undo(payload, n), data)
         return packed
 
