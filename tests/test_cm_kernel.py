@@ -23,8 +23,9 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "src"))
 
-from cm_codec import (AVG, BYTE, GRAD, HASH_MUL, MASK64, MATCH, MEAN, ORDER,  # noqa: E402
-                      POS, QBYTE, RATE, WORD, ContextMixCodec, logistic_tables)
+from cm_codec import (AVG, BYTE, EXTRAP, GRAD, GRADQ, HASH_MUL, MASK64, MATCH,  # noqa: E402
+                      MEAN, ORDER, POS, QBYTE, SEL_MATCH, SEL_NONE, SEL_POS, WORD,
+                      ContextMixCodec, logistic_tables)
 from rangecoder import BinaryDecoder, BinaryEncoder  # noqa: E402
 
 
@@ -39,7 +40,11 @@ CONTEXT_LISTS = [
     [[(AVG, 5), (POS, 3)], [(ORDER, 6)], [(ORDER, 0), (BYTE, 3)], [(ORDER, 9)]],
     [[(ORDER, 1)], [(MATCH, 3)], [(WORD, 0)]],
     [[(QBYTE, 8 + 2), (QBYTE, 7 * 8 + 3)], [(POS, 2), (MEAN, 2 + (5 << 8))], [(MATCH, 5)]],
+    [[(EXTRAP, 8 + 3), (EXTRAP, 7 * 8 + 2)], [(GRADQ, 7 * 8 + 2)], [(ORDER, 2)]],
 ]
+
+# (mixer selector, counter schedule) pairs tried with every context list.
+SELECTORS = [((SEL_NONE, 0), (10, 15)), ((SEL_MATCH, 4), (6, 11)), ((SEL_POS, 3), (10, 20))]
 
 
 # ---- Classes ---- #
@@ -53,8 +58,9 @@ class KernelMatchesReference(unittest.TestCase):
                  bytes(rng.getrandbits(8) for _ in range(2000)),
                  bytes((i * i // 7) & 255 for i in range(3000))]
         for contexts in CONTEXT_LISTS:
-            for params in ((22, 30, 6, 0), (12, 5, 3, 7), (16, 30, 9, 5 + 16)):
-                codec = ContextMixCodec(contexts, *params)
+            for params, (sel, rate) in zip(((22, 30, 6, 0), (12, 5, 3, 7), (16, 30, 9, 5 + 16)),
+                                           SELECTORS):
+                codec = ContextMixCodec(contexts, *params, sel=sel, rate=rate)
                 for data in blobs:
                     fast = codec.encode(data)
                     self.assertEqual(fast, reference_encode(codec, data),
@@ -91,14 +97,22 @@ def reference_hashes(contexts, hist, i, word, mv):
                     v = 4 * sum(hist[i - stride * k] for k in range(1, count + 1)) // count
                 else:
                     v = 1024
+            elif kind == EXTRAP:
+                d = arg >> 3
+                b1 = hist[i - d] if i >= d else 0
+                b2 = hist[i - 2 * d] if i >= 2 * d else 0
+                v = min(255, max(0, 2 * b1 - b2)) >> (arg & 7)
             else:
+                w = arg >> 3 if kind == GRADQ else arg
                 w_ = hist[i - 1] if i >= 1 else 0
-                n_ = hist[i - arg] if i >= arg else w_
+                n_ = hist[i - w] if i >= w else w_
                 if kind == AVG:
                     v = (w_ + n_) >> 1
                 else:
-                    nw = hist[i - arg - 1] if i > arg else n_
+                    nw = hist[i - w - 1] if i > w else n_
                     v = min(255, max(0, w_ + n_ - nw))
+                    if kind == GRADQ:
+                        v >>= arg & 7
             h = ((h ^ v) * HASH_MUL + kind) & MASK64
         hs.append((h >> 20) ^ (h >> 41))
     return hs
@@ -109,12 +123,15 @@ def reference_run(codec, hist, n, enc, dec):
     nc = len(codec.contexts)
     mask = (1 << codec.table_bits) - 1
     tables = [[2048 << 10] * (mask + 1) for _ in range(nc)]
-    weights = [[(1 << 16) * 3 // 10] * nc for _ in range(256)]
+    weights = [[(1 << 16) * 3 // 10] * nc for _ in range(256 * codec.weight_sets())]
+    rate = [65536 * 10 // (codec.rate[0] * n + codec.rate[1]) for n in range(64)]
     stretch, squash = logistic_tables()
     idxs = [0] * nc
     sts = [0] * nc
     word = 0
-    minlen = max([a for c in codec.contexts for k, a in c if k == MATCH] or [0])
+    sel_kind, sel_arg = codec.sel
+    minlen = max([a for c in codec.contexts for k, a in c if k == MATCH]
+                 + ([sel_arg] if sel_kind == SEL_MATCH else []) + [0])
     mtab, mptr, mlen, mv = {}, 0, 0, 1 << 16
     rate_apm, order_apm = codec.apm & 15, codec.apm >> 4
     apm_init = [squash[min(4095, (j - 16) * 128 + 2048)] * 16 for j in range(33)]
@@ -122,9 +139,15 @@ def reference_run(codec, hist, n, enc, dec):
     for i in range(n):
         hs = reference_hashes(codec.contexts, hist, i, word, mv)
         prev = hist[i - 1] if i and order_apm else 0
+        if sel_kind == SEL_MATCH:
+            group = 0 if not mlen else (1 if mlen < 8 else (2 if mlen < 16 else 3))
+        elif sel_kind == SEL_POS:
+            group = i % sel_arg
+        else:
+            group = 0
         c0 = 1
         for j in range(7, -1, -1):
-            ws = weights[c0]
+            ws = weights[group * 256 + c0]
             dot = 0
             for k in range(nc):
                 idxs[k] = (hs[k] + c0 * 0x9E3779B1) & mask
@@ -153,7 +176,7 @@ def reference_run(codec, hist, n, enc, dec):
                 ws[k] += (sts[k] * err) >> 14
                 v = tables[k][idxs[k]]
                 cnt, p = v & 63, v >> 6
-                p += (((65535 if bit else 0) - p) * RATE[cnt]) >> 16
+                p += (((65535 if bit else 0) - p) * rate[cnt]) >> 16
                 tables[k][idxs[k]] = (p << 6) | min(cnt + 1, codec.limit)
             c0 = (c0 << 1) | bit
         byte = c0 & 0xFF

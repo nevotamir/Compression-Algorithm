@@ -14,11 +14,20 @@ Description:
          are seen: a zero flag, then the magnitude (bit length in unary, then
          the lower bits) and the sign;
       3. the first row and first column ("edges"). The interior is known now,
-         so assuming the image is continuous across the block border gives a
+         so assuming the image is smooth across the block border gives a
          numeric prediction of each edge coefficient from the neighbouring
-         block (Lepton's edge prediction, via 1-D DCT profiles). Its size and
-         sign are used as contexts;
+         block (Lepton-style edge prediction, via 1-D DCT profiles). Its size
+         and sign are used as contexts;
       4. the DC value, predicted the same way from both borders.
+
+    Smooth across the border means: extrapolate the neighbour's last two
+    pixel rows (or columns) linearly to the border, do the same with this
+    block's first two, and ask that both meet. Only the two-row slope makes
+    this better than simply asking the edge pixels to be equal: on the course
+    JPEG sample the mean error of the luminance DC prediction drops by about
+    30% and the coefficients take ~1.3% fewer bytes.
+    The interior sign is coded with the signs of the same coefficient in the
+    blocks above and to the left as context.
     Contexts use the neighbouring blocks above and to the left, the position
     in the block and what was already coded in this block. Two or three
     contexts per decision are combined by a small logistic mixer.
@@ -50,11 +59,22 @@ INTERIOR = tuple((k, ZIGZAG[k]) for k in range(1, 64)
                  if ZIGZAG[k] >> 3 and ZIGZAG[k] & 7)
 INTERIOR_NAT = tuple(z for _, z in INTERIOR)
 
-# Edge prediction weights, scaled by 4096 (see _edge_weights).
+# Edge prediction weights, scaled by 4096. _basis(y, w) is the 1-D DCT basis
+# function w at pixel row y (up to a constant factor). A profile weighted by
+# 1.5 * row 7 - 0.5 * row 6 is the neighbour's pixel row extrapolated half a
+# pixel to the border; 1.5 * row 0 - 0.5 * row 1 does the same for this block.
+# Dividing by the DC basis (1/sqrt 2) turns pixel units into DC units.
 _R2 = 1 / math.sqrt(2)
-_COS = [math.cos(v * math.pi / 16) for v in range(8)]
-W_NEIGH = [4096] + [int(round(4096 * (-1) ** w * _COS[w] / _R2)) for w in range(1, 8)]
-W_CUR = [0] + [int(round(4096 * _COS[w] / _R2)) for w in range(1, 8)]
+
+
+def _basis(y, w):
+    return (_R2 if w == 0 else 1.0) * math.cos((2 * y + 1) * w * math.pi / 16)
+
+
+W_NEIGH = [int(round(4096 * (1.5 * _basis(7, w) - 0.5 * _basis(6, w)) / _R2))
+           for w in range(8)]
+W_CUR = [0] + [int(round(4096 * (1.5 * _basis(0, w) - 0.5 * _basis(1, w)) / _R2))
+               for w in range(1, 8)]
 
 # Context table layout: name -> size; offsets assigned below.
 _SIZES = (
@@ -62,7 +82,7 @@ _SIZES = (
     ("ZF0", 2 * 64 * 8 * 10), ("ZF1", 2 * 64 * 16 * 4), ("ZF2", 2 * 24 * 8 * 8),
     ("MG0", 2 * 17 * 10 * 11), ("MG1", 2 * 24 * 16 * 11), ("MG2", 2 * 16 * 16 * 11),
     ("MT0", 2 * 12 * 12 * 10), ("MT1", 2 * 64 * 12 * 12),
-    ("SG", 2 * 64),
+    ("SG", 2 * 64 * 9),
     ("EN0", 2 * 2 * 9 * 8), ("EN1", 2 * 2 * 16 * 8),
     ("EZ0", 2 * 2 * 8 * 9 * 4), ("EZ1", 2 * 2 * 8 * 8), ("EZ2", 2 * 2 * 9 * 8),
     ("EM0", 2 * 2 * 8 * 9 * 11), ("EM1", 2 * 8 * 16 * 11),
@@ -372,7 +392,12 @@ def code_scan(coder, info, blocks):
                 a = (a << 1) | code2(MT0 + ((cc * 12 + s) * 12 + jj) * 10 + (mb if sh == s - 2 else 0),
                                      MT1 + ((cc * 64 + k) * 12 + s) * 12 + sh,
                                      WMT + cc * 3, (val >> sh) & 1 if val > 0 else ((-val) >> sh) & 1)
-            if code1(SG + cc * 64 + k, 1 if val < 0 else 0):
+            # sign context: sign of the same coefficient above and to the left
+            sa = Ab[z] if Ab else 0
+            sl = Lb[z] if Lb else 0
+            sctx = ((0 if not sa else (1 if sa > 0 else 2)) * 3
+                    + (0 if not sl else (1 if sl > 0 else 2)))
+            if code1(SG + (cc * 64 + k) * 9 + sctx, 1 if val < 0 else 0):
                 a = -a
             blk[z] = a
             nzpos.append(z)
