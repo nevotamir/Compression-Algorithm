@@ -72,23 +72,23 @@ TIMESTAMPS = (b"Mon Jan  2 03:04:05 2023", b"Tue Feb 29 23:59:59 2028",
 
 def load_samples(data_dir):
     """Map sample name -> bytes for the samples present in ``data_dir``."""
-    out = {}
+    samples = {}
     for name in SAMPLE_NAMES:
         path = os.path.join(data_dir, name)
         if os.path.exists(path):
-            with open(path, "rb") as f:
-                out[name] = f.read()
-    return out
+            with open(path, "rb") as file:
+                samples[name] = file.read()
+    return samples
 
 
 def wrap(body, stamp=None):
     """Put ``body`` in the course's .mat header, with its length fields set
     and optionally another creation timestamp."""
-    head = template(len(body))
+    header = template(len(body))
     if stamp is not None:
-        at = bytes(head).index(b"Created on: ") + len(b"Created on: ")
-        head[at:at + len(stamp)] = stamp
-    return bytes(head) + bytes(body)
+        position = bytes(header).index(b"Created on: ") + len(b"Created on: ")
+        header[position:position + len(stamp)] = stamp
+    return bytes(header) + bytes(body)
 
 
 def flip_bits(data, rate, rng):
@@ -109,17 +109,17 @@ def substitute_bytes(data, count, rng):
     return bytes(out)
 
 
-def add_noise8(data, amp, rng):
-    """Add uniform +-amp noise to every byte, clamped to 0..255."""
-    return bytes(min(255, max(0, b + rng.randint(-amp, amp))) for b in data)
+def add_noise8(data, amplitude, rng):
+    """Add uniform +-amplitude noise to every byte, clamped to 0..255."""
+    return bytes(min(255, max(0, byte + rng.randint(-amplitude, amplitude))) for byte in data)
 
 
-def add_noise16(data, amp, rng):
-    """Add +-amp noise to each big-endian uint16 word (wraps around)."""
+def add_noise16(data, amplitude, rng):
+    """Add +-amplitude noise to each big-endian uint16 word (wraps around)."""
     out = bytearray(data)
     for i in range(0, len(out) - 1, 2):
-        v = (((out[i] << 8) | out[i + 1]) + rng.randint(-amp, amp)) & 0xFFFF
-        out[i], out[i + 1] = v >> 8, v & 0xFF
+        value = (((out[i] << 8) | out[i + 1]) + rng.randint(-amplitude, amplitude)) & 0xFFFF
+        out[i], out[i + 1] = value >> 8, value & 0xFF
     return bytes(out)
 
 
@@ -140,33 +140,37 @@ def jpeg_from_tiff(body):
     shared JPEGTables (DQT/DHT) and the tile's own frame and scan. Returns
     None if the TIFF tags are not where expected."""
     try:
-        ifd = struct.unpack_from("<I", body, 4)[0]
-        count = struct.unpack_from("<H", body, ifd)[0]
+        directory = struct.unpack_from("<I", body, 4)[0]
+        entry_count = struct.unpack_from("<H", body, directory)[0]
         tags = {}
-        for k in range(count):
-            tag, _typ, cnt, val = struct.unpack_from("<HHII", body, ifd + 2 + 12 * k)
-            tags[tag] = (cnt, val)
-        offs = struct.unpack_from("<I", body, tags[324][1])[0]
-        size = struct.unpack_from("<I", body, tags[325][1])[0]
-        tcnt, toff = tags[347]
+        for k in range(entry_count):
+            tag, _field_type, value_count, value = struct.unpack_from(
+                "<HHII", body, directory + 2 + 12 * k)
+            tags[tag] = (value_count, value)
+        tile_offset = struct.unpack_from("<I", body, tags[324][1])[0]
+        tile_size = struct.unpack_from("<I", body, tags[325][1])[0]
+        tables_size, tables_offset = tags[347]
     except (struct.error, KeyError):
         return None
-    tables = body[toff:toff + tcnt]
-    tile = body[offs:offs + size]
+    tables = body[tables_offset:tables_offset + tables_size]
+    tile = body[tile_offset:tile_offset + tile_size]
     if not (tables[:2] == tile[:2] == b"\xff\xd8" and tables[-2:] == b"\xff\xd9"):
         return None
     return b"\xff\xd8" + tables[2:-2] + tile[2:]
 
 
 def _edge(samples):
-    s1 = samples[SAMPLE_NAMES[0]] if SAMPLE_NAMES[0] in samples else next(iter(samples.values()))
+    if SAMPLE_NAMES[0] in samples:
+        first_sample = samples[SAMPLE_NAMES[0]]
+    else:
+        first_sample = next(iter(samples.values()))
     yield "empty", b""
-    for b in (0, 1, 0x7F, 0x80, 0xFF):
-        yield "byte_%02x" % b, bytes([b])
+    for byte in (0, 1, 0x7F, 0x80, 0xFF):
+        yield "byte_%02x" % byte, bytes([byte])
     yield "two_bytes", b"\xff\xd8"
-    yield "header_only", s1[:HEADER_LEN]
-    yield "header_minus_1", s1[:HEADER_LEN - 1]
-    yield "header_plus_1", s1[:HEADER_LEN + 1]
+    yield "header_only", first_sample[:HEADER_LEN]
+    yield "header_minus_1", first_sample[:HEADER_LEN - 1]
+    yield "header_plus_1", first_sample[:HEADER_LEN + 1]
     yield "empty_body_wrapped", wrap(b"")
     yield "one_byte_body_wrapped", wrap(b"A")
     yield "tiff_magic_only", b"II*\x00"
@@ -180,21 +184,21 @@ def _edge(samples):
 
 def _per_sample(tag, full, rng):
     body = full[HEADER_LEN:]
-    n = len(body)
+    length = len(body)
 
-    for k in SLICE_LENS:
-        if k <= n:
-            yield "slice", "%s_prefix_%d" % (tag, k), body[:k]
-    for k in (100, 4096, 20000):
-        start = rng.randrange(0, n - k)
-        yield "slice", "%s_window_%d_at_%d" % (tag, k, start), body[start:start + k]
+    for size in SLICE_LENS:
+        if size <= length:
+            yield "slice", "%s_prefix_%d" % (tag, size), body[:size]
+    for size in (100, 4096, 20000):
+        start = rng.randrange(0, length - size)
+        yield "slice", "%s_window_%d_at_%d" % (tag, size, start), body[start:start + size]
     yield "slice", "%s_suffix_1000" % tag, body[-1000:]
     yield "slice", "%s_body" % tag, body
 
-    for k in (1, 7, 1000, 4096, 4097, 30001, 65535):
-        if k <= n:
-            stamp = TIMESTAMPS[k % len(TIMESTAMPS)]
-            yield "rewrap", "%s_wrap_%d" % (tag, k), wrap(body[:k], stamp)
+    for size in (1, 7, 1000, 4096, 4097, 30001, 65535):
+        if size <= length:
+            stamp = TIMESTAMPS[size % len(TIMESTAMPS)]
+            yield "rewrap", "%s_wrap_%d" % (tag, size), wrap(body[:size], stamp)
     yield "rewrap", "%s_new_timestamp" % tag, wrap(body, TIMESTAMPS[0])
 
     for _ in range(4):
@@ -203,10 +207,11 @@ def _per_sample(tag, full, rng):
     yield "truncate", "%s_cut_last_byte" % tag, full[:-1]
     yield "truncate", "%s_extra_byte" % tag, full + b"\x00"
 
-    for k in (1, 2, 3, 7):
-        yield "shift", "%s_prepend_%d" % (tag, k), bytes(rng.getrandbits(8) for _ in range(k)) + body
+    for size in (1, 2, 3, 7):
+        prefix = bytes(rng.getrandbits(8) for _ in range(size))
+        yield "shift", "%s_prepend_%d" % (tag, size), prefix + body
     yield "shift", "%s_drop_first_1" % tag, body[1:]
-    yield "shift", "%s_rotate_half" % tag, body[n // 2:] + body[:n // 2]
+    yield "shift", "%s_rotate_half" % tag, body[length // 2:] + body[:length // 2]
     yield "shift", "%s_wrapped_drop_first_1" % tag, wrap(body[1:])
 
     for rate in (1e-4, 1e-3, 1e-2):
@@ -247,51 +252,53 @@ def _image(body, rng):
     rows = image_rows(pixels, IMAGE_WIDTH)
     yield "variant", "image_raw_pixels", b"".join(rows)
     yield "variant", "image_flip_vertical", b"".join(rows[::-1])
-    yield "variant", "image_flip_horizontal", b"".join(r[::-1] for r in rows)
-    cols = [bytes(r[x] for r in rows) for x in range(IMAGE_WIDTH)]
-    yield "variant", "image_transposed", b"".join(cols)
-    for w in (100, 256, 300, 384, 500, 511):
-        yield "variant", "image_crop_w%d" % w, b"".join(r[:w] for r in rows)
-    yield "variant", "image_downsample_2", b"".join(r[::2] for r in rows[::2])
+    yield "variant", "image_flip_horizontal", b"".join(row[::-1] for row in rows)
+    columns = [bytes(row[x] for row in rows) for x in range(IMAGE_WIDTH)]
+    yield "variant", "image_transposed", b"".join(columns)
+    for width in (100, 256, 300, 384, 500, 511):
+        yield "variant", "image_crop_w%d" % width, b"".join(row[:width] for row in rows)
+    yield "variant", "image_downsample_2", b"".join(row[::2] for row in rows[::2])
     yield "variant", "image_upscale_2", b"".join(
-        bytes(b for p in r for b in (p, p)) * 2 for r in rows[:64])
+        bytes(byte for pixel in row for byte in (pixel, pixel)) * 2 for row in rows[:64])
     yield "noise", "image_noise_1", add_noise8(pixels, 1, rng)
     yield "noise", "image_noise_4", add_noise8(pixels, 4, rng)
     yield "noise", "image_noise_32", add_noise8(pixels, 32, rng)
-    yield "variant", "image_16bit", b"".join(struct.pack("<H", p * 257) for p in pixels[:32768])
-    yield "variant", "image_rgb_gray", bytes(b for p in pixels[:21845] for b in (p, p, p))
+    yield "variant", "image_16bit", b"".join(struct.pack("<H", pixel * 257)
+                                             for pixel in pixels[:32768])
+    yield "variant", "image_rgb_gray", bytes(byte for pixel in pixels[:21845]
+                                             for byte in (pixel, pixel, pixel))
 
 
 def _jpeg(body, rng):
-    jpg = jpeg_from_tiff(body)
-    if jpg is None:
+    jpeg = jpeg_from_tiff(body)
+    if jpeg is None:
         return
-    yield "jpeg", "jpeg_standalone_tile", jpg
-    yield "jpeg", "jpeg_standalone_wrapped", wrap(jpg)
-    scan = jpg.index(b"\xff\xda")
-    for frac in (0.0, 0.01, 0.25, 0.5, 0.99):
-        cut = scan + 2 + int(frac * (len(jpg) - scan - 2))
-        yield "jpeg", "jpeg_truncated_%g" % frac, jpg[:cut]
-    yield "jpeg", "jpeg_no_eoi", jpg[:-2]
-    yield "jpeg", "jpeg_cut_in_header", jpg[:scan // 2]
-    for k in range(3):
-        pos = rng.randrange(scan + 20, len(jpg) - 2)
-        out = bytearray(jpg)
+    yield "jpeg", "jpeg_standalone_tile", jpeg
+    yield "jpeg", "jpeg_standalone_wrapped", wrap(jpeg)
+    scan = jpeg.index(b"\xff\xda")
+    for fraction in (0.0, 0.01, 0.25, 0.5, 0.99):
+        cut = scan + 2 + int(fraction * (len(jpeg) - scan - 2))
+        yield "jpeg", "jpeg_truncated_%g" % fraction, jpeg[:cut]
+    yield "jpeg", "jpeg_no_eoi", jpeg[:-2]
+    yield "jpeg", "jpeg_cut_in_header", jpeg[:scan // 2]
+    for _ in range(3):
+        pos = rng.randrange(scan + 20, len(jpeg) - 2)
+        out = bytearray(jpeg)
         out[pos] ^= 1 << rng.randrange(8)
         yield "jpeg", "jpeg_scan_bitflip_%d" % pos, bytes(out)
-    yield "jpeg", "jpeg_scan_bitflips_1e-3", jpg[:scan] + flip_bits(jpg[scan:], 1e-3, rng)
-    out = bytearray(jpg)
+    yield "jpeg", "jpeg_scan_bitflips_1e-3", jpeg[:scan] + flip_bits(jpeg[scan:], 1e-3, rng)
+    out = bytearray(jpeg)
     out[scan + 100:scan + 102] = b"\xff\x00"
     yield "jpeg", "jpeg_stuffed_ff", bytes(out)
-    out = bytearray(jpg)
+    out = bytearray(jpeg)
     out[scan + 200:scan + 202] = b"\xff\xd3"
     yield "jpeg", "jpeg_stray_rst", bytes(out)
-    out = bytearray(jpg)
-    dqt = jpg.index(b"\xff\xdb")
+    out = bytearray(jpeg)
+    dqt = jpeg.index(b"\xff\xdb")
     out[dqt + 5:dqt + 69] = bytes(rng.randrange(1, 256) for _ in range(64))
     yield "jpeg", "jpeg_random_quant", bytes(out)
-    yield "jpeg", "jpeg_twice", jpg + jpg
-    yield "jpeg", "jpeg_after_text", b"x" * 1000 + jpg
+    yield "jpeg", "jpeg_twice", jpeg + jpeg
+    yield "jpeg", "jpeg_after_text", b"x" * 1000 + jpeg
     # TIFF wrapper with damaged tile tables (tiff_transform must still invert)
     damaged = bytearray(body)
     struct.pack_into("<I", damaged, 4872, 0xFFFFFFFF)
@@ -305,29 +312,32 @@ def _jpeg(body, rng):
 
 
 def _concat(samples, rng):
-    bodies = [samples[k][HEADER_LEN:] for k in SAMPLE_NAMES if k in samples]
-    fulls = [samples[k] for k in SAMPLE_NAMES if k in samples]
+    bodies = [samples[name][HEADER_LEN:] for name in SAMPLE_NAMES if name in samples]
+    fulls = [samples[name] for name in SAMPLE_NAMES if name in samples]
     yield "concat", "all_bodies", b"".join(bodies)
     yield "concat", "all_files", b"".join(fulls)
     for i in range(len(bodies)):
         for j in range(len(bodies)):
             if i != j:
-                yield "concat", "half_%d_half_%d" % (i + 1, j + 1), bodies[i][:32768] + bodies[j][:32768]
-    a, b = bodies[0], bodies[-1]
-    yield "concat", "interleave_bytes_1_4", bytes(x for pair in zip(a[:32768], b[:32768]) for x in pair)
-    blocks = [bodies[rng.randrange(len(bodies))][k:k + 4096] for k in range(0, 65536, 4096)]
+                yield ("concat", "half_%d_half_%d" % (i + 1, j + 1),
+                       bodies[i][:32768] + bodies[j][:32768])
+    first, last = bodies[0], bodies[-1]
+    yield "concat", "interleave_bytes_1_4", bytes(byte for pair in zip(first[:32768], last[:32768])
+                                                  for byte in pair)
+    blocks = [bodies[rng.randrange(len(bodies))][offset:offset + 4096]
+              for offset in range(0, 65536, 4096)]
     yield "concat", "mixed_4k_blocks", b"".join(blocks)
     yield "concat", "sample_twice", fulls[0] * 2
     yield "concat", "body_wrapped_double", wrap(bodies[0] + bodies[1])
 
 
 def _large(samples, rng):
-    bodies = [samples[k][HEADER_LEN:] for k in SAMPLE_NAMES if k in samples]
-    fulls = [samples[k] for k in SAMPLE_NAMES if k in samples]
+    bodies = [samples[index][HEADER_LEN:] for index in SAMPLE_NAMES if index in samples]
+    fulls = [samples[index] for index in SAMPLE_NAMES if index in samples]
     yield "large", "all_files_x2", b"".join(fulls) * 2
-    for k, name in enumerate(SAMPLE_NAMES):
+    for index, name in enumerate(SAMPLE_NAMES):
         if name in samples:
-            data = (bodies[k] * 16)[:MAX_LEN]
+            data = (bodies[index] * 16)[:MAX_LEN]
             yield "large", "%s_x16_exact_1MiB" % name[:-4], data
     tiled = (b"".join(bodies) * 4)[:MAX_LEN]
     yield "large", "mixed_exact_1MiB", tiled
@@ -337,14 +347,15 @@ def _large(samples, rng):
 
 
 def _random(samples, rng):
-    for n in (1000, 65536):
-        yield "random", "random_%d" % n, bytes(rng.getrandbits(8) for _ in range(n))
+    for length in (1000, 65536):
+        yield "random", "random_%d" % length, bytes(rng.getrandbits(8) for _ in range(length))
     yield "random", "random_wrapped", wrap(bytes(rng.getrandbits(8) for _ in range(65536)))
     for name in SAMPLE_NAMES:
         if name in samples:
             body = samples[name][HEADER_LEN:]
             mask = bytes(rng.getrandbits(8) & 0x0F for _ in range(len(body)))
-            yield "random", "%s_xor_low_nibble" % name[:-4], bytes(x ^ m for x, m in zip(body, mask))
+            yield "random", "%s_xor_low_nibble" % name[:-4], bytes(
+                byte ^ mask_byte for byte, mask_byte in zip(body, mask))
 
 
 def build_dataset(samples, seed=SEED, include_large=True):
@@ -370,9 +381,9 @@ def build_dataset(samples, seed=SEED, include_large=True):
                 add(group, item, data)
     specific = ((SAMPLE_NAMES[0], _text), (SAMPLE_NAMES[1], _words),
                 (SAMPLE_NAMES[2], _jpeg), (SAMPLE_NAMES[3], _image))
-    for name, gen in specific:
+    for name, generator in specific:
         if name in samples:
-            for group, item, data in gen(samples[name][HEADER_LEN:], rng):
+            for group, item, data in generator(samples[name][HEADER_LEN:], rng):
                 add(group, item, data)
     for group, item, data in _concat(samples, rng):
         add(group, item, data)

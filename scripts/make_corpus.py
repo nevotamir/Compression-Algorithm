@@ -153,11 +153,12 @@ def _log(rng, n_bytes):
     services = ["auth", "db", "api", "cache", "worker"]
     lines = []
     size = 0
-    sec = 0
+    seconds = 0
     while size < n_bytes:
-        sec += rng.randint(0, 3)
-        line = "2026-12-17T%02d:%02d:%02d.%03dZ %-5s [%s] request %08x took %d ms from 10.0.%d.%d\n" % (
-            sec // 3600 % 24, sec // 60 % 60, sec % 60, rng.randint(0, 999),
+        seconds += rng.randint(0, 3)
+        line = ("2026-12-17T%02d:%02d:%02d.%03dZ %-5s [%s] request %08x took %d ms"
+                " from 10.0.%d.%d\n") % (
+            seconds // 3600 % 24, seconds // 60 % 60, seconds % 60, rng.randint(0, 999),
             rng.choice(levels), rng.choice(services), rng.getrandbits(32),
             rng.randint(1, 900), rng.randint(0, 9), rng.randint(1, 254))
         lines.append(line)

@@ -65,136 +65,149 @@ class KernelMatchesReference(unittest.TestCase):
 
 # ---- Functions ---- #
 
-def reference_hashes(contexts, hist, i, word, mv):
-    """One 64-bit hash per context for the byte at position i."""
-    hs = []
-    for ci, ctx in enumerate(contexts):
-        h = (ci + 1) * 0x2545F4914F6CDD1D
-        for kind, arg in ctx:
+def reference_hashes(contexts, history, position, word_hash, match_value):
+    """One 64-bit hash per context for the byte at ``position``."""
+    hashes = []
+    for context_index, context in enumerate(contexts):
+        h = (context_index + 1) * 0x2545F4914F6CDD1D
+        for kind, arg in context:
             if kind == ORDER:
-                lo = max(0, i - arg)
-                v = int.from_bytes(hist[lo:i], "little") + (1 << (8 * (i - lo)))
+                first = max(0, position - arg)
+                value = (int.from_bytes(history[first:position], "little")
+                         + (1 << (8 * (position - first))))
             elif kind == BYTE:
-                v = hist[i - arg] if i >= arg else 256
+                value = history[position - arg] if position >= arg else 256
             elif kind == POS:
-                v = i % arg
+                value = position % arg
             elif kind == WORD:
-                v = word
+                value = word_hash
             elif kind == MATCH:
-                v = mv
+                value = match_value
             elif kind == QBYTE:
-                d = arg >> 3
-                v = hist[i - d] >> (arg & 7) if i >= d else 256
+                distance = arg >> 3
+                value = history[position - distance] >> (arg & 7) if position >= distance else 256
             elif kind == MEAN:
                 stride, count = arg & 255, arg >> 8
-                if i >= stride * count:
-                    v = 4 * sum(hist[i - stride * k] for k in range(1, count + 1)) // count
+                if position >= stride * count:
+                    value = 4 * sum(history[position - stride * k]
+                                    for k in range(1, count + 1)) // count
                 else:
-                    v = 1024
-            else:
-                w_ = hist[i - 1] if i >= 1 else 0
-                n_ = hist[i - arg] if i >= arg else w_
+                    value = 1024
+            else:  # GRAD or AVG
+                left = history[position - 1] if position >= 1 else 0
+                above = history[position - arg] if position >= arg else left
                 if kind == AVG:
-                    v = (w_ + n_) >> 1
+                    value = (left + above) >> 1
                 else:
-                    nw = hist[i - arg - 1] if i > arg else n_
-                    v = min(255, max(0, w_ + n_ - nw))
-            h = ((h ^ v) * HASH_MUL + kind) & MASK64
-        hs.append((h >> 20) ^ (h >> 41))
-    return hs
+                    above_left = history[position - arg - 1] if position > arg else above
+                    value = min(255, max(0, left + above - above_left))
+            h = ((h ^ value) * HASH_MUL + kind) & MASK64
+        hashes.append((h >> 20) ^ (h >> 41))
+    return hashes
 
 
-def reference_run(codec, hist, n, enc, dec):
+def reference_run(codec, history, n, encoder, decoder):
     """The original, unspecialised model loop of ContextMixCodec."""
-    nc = len(codec.contexts)
-    mask = (1 << codec.table_bits) - 1
-    tables = [[2048 << 10] * (mask + 1) for _ in range(nc)]
-    weights = [[(1 << 16) * 3 // 10] * nc for _ in range(256)]
+    context_count = len(codec.contexts)
+    slot_mask = (1 << codec.table_bits) - 1
+    tables = [[2048 << 10] * (slot_mask + 1) for _ in range(context_count)]
+    weights = [[(1 << 16) * 3 // 10] * context_count for _ in range(256)]
     stretch, squash = logistic_tables()
-    idxs = [0] * nc
-    sts = [0] * nc
-    word = 0
-    minlen = max([a for c in codec.contexts for k, a in c if k == MATCH] or [0])
-    mtab, mptr, mlen, mv = {}, 0, 0, 1 << 16
-    rate_apm, order_apm = codec.apm & 15, codec.apm >> 4
-    apm_init = [squash[min(4095, (j - 16) * 128 + 2048)] * 16 for j in range(33)]
-    apm = {}
-    for i in range(n):
-        hs = reference_hashes(codec.contexts, hist, i, word, mv)
-        prev = hist[i - 1] if i and order_apm else 0
-        c0 = 1
-        for j in range(7, -1, -1):
-            ws = weights[c0]
+    slots = [0] * context_count
+    stretched = [0] * context_count
+    word_hash = 0
+    match_min_length = max([arg for context in codec.contexts
+                            for kind, arg in context if kind == MATCH] or [0])
+    match_table, match_pointer, match_length, match_value = {}, 0, 0, 1 << 16
+    apm_rate, apm_order = codec.apm & 15, codec.apm >> 4
+    apm_initial_row = [squash[min(4095, (bucket - 16) * 128 + 2048)] * 16
+                       for bucket in range(33)]
+    apm_rows = {}
+    for position in range(n):
+        hashes = reference_hashes(codec.contexts, history, position, word_hash, match_value)
+        previous_byte = history[position - 1] if position and apm_order else 0
+        partial = 1  # bits of the byte coded so far, after a leading 1
+        for bit_index in range(7, -1, -1):
+            weight_set = weights[partial]
             dot = 0
-            for k in range(nc):
-                idxs[k] = (hs[k] + c0 * 0x9E3779B1) & mask
-                sts[k] = stretch[tables[k][idxs[k]] >> 10]
-                dot += ws[k] * sts[k]
+            for k in range(context_count):
+                slots[k] = (hashes[k] + partial * 0x9E3779B1) & slot_mask
+                stretched[k] = stretch[tables[k][slots[k]] >> 10]
+                dot += weight_set[k] * stretched[k]
             dot = max(-2047, min(2047, dot >> 16))
-            pr = squash[dot + 2048]
-            pf = pr
+            p_mix = squash[dot + 2048]
+            p_final = p_mix
             if codec.apm:
-                row = apm.setdefault(prev * 256 + c0, list(apm_init))
-                sa = stretch[pr] + 2048
-                lo, wa = sa >> 7, sa & 127
-                pa = (row[lo] * (128 - wa) + row[lo + 1] * wa) >> 11
-                pf = max(1, min(4095, (pr + 3 * pa) >> 2))
-            if enc is not None:
-                bit = (hist[i] >> j) & 1
-                enc.encode(bit, pf)
+                row = apm_rows.setdefault(previous_byte * 256 + partial, list(apm_initial_row))
+                apm_input = stretch[p_mix] + 2048
+                bucket, apm_weight = apm_input >> 7, apm_input & 127
+                p_apm = (row[bucket] * (128 - apm_weight) + row[bucket + 1] * apm_weight) >> 11
+                p_final = max(1, min(4095, (p_mix + 3 * p_apm) >> 2))
+            if encoder is not None:
+                bit = (history[position] >> bit_index) & 1
+                encoder.encode(bit, p_final)
             else:
-                bit = dec.decode(pf)
+                bit = decoder.decode(p_final)
             if codec.apm:
-                target = ((1 << 16) + (1 << rate_apm) - 2) if bit else 0
-                near = lo + (wa >> 6)
-                row[near] += (target - row[near]) >> rate_apm
-            err = ((bit << 12) - pr) * codec.learning_rate
-            for k in range(nc):
-                ws[k] += (sts[k] * err) >> 14
-                v = tables[k][idxs[k]]
-                cnt, p = v & 63, v >> 6
-                p += (((65535 if bit else 0) - p) * RATE[cnt]) >> 16
-                tables[k][idxs[k]] = (p << 6) | min(cnt + 1, codec.counter_limit)
-            c0 = (c0 << 1) | bit
-        byte = c0 & 0xFF
-        hist[i] = byte
-        if minlen:
-            mtab, mptr, mlen, mv = reference_match(hist, i, minlen, mtab, mptr, mlen)
+                target = ((1 << 16) + (1 << apm_rate) - 2) if bit else 0
+                nearest = bucket + (apm_weight >> 6)
+                row[nearest] += (target - row[nearest]) >> apm_rate
+            error = ((bit << 12) - p_mix) * codec.learning_rate
+            for k in range(context_count):
+                weight_set[k] += (stretched[k] * error) >> 14
+                slot_value = tables[k][slots[k]]
+                count, probability = slot_value & 63, slot_value >> 6
+                probability += (((65535 if bit else 0) - probability) * RATE[count]) >> 16
+                tables[k][slots[k]] = (probability << 6) | min(count + 1, codec.counter_limit)
+            partial = (partial << 1) | bit
+        byte = partial & 0xFF
+        history[position] = byte
+        if match_min_length:
+            match_table, match_pointer, match_length, match_value = reference_match(
+                history, position, match_min_length, match_table, match_pointer, match_length)
         byte = byte + 32 if 65 <= byte <= 90 else byte
-        word = (word * 263 + byte) & 0xFFFFFFFF if 97 <= byte <= 122 else 0
+        word_hash = (word_hash * 263 + byte) & 0xFFFFFFFF if 97 <= byte <= 122 else 0
 
 
-def reference_match(hist, i, minlen, mtab, mptr, mlen):
-    """Match model state after byte i: (table, pointer, length, atom value)."""
-    if mlen and hist[mptr] == hist[i]:
-        mlen += 1
-        mptr += 1
+def reference_match(history, position, min_length, match_table, match_pointer, match_length):
+    """Match model state after the byte at ``position``: (table, pointer,
+    length, atom value)."""
+    if match_length and history[match_pointer] == history[position]:
+        match_length += 1
+        match_pointer += 1
     else:
-        mlen = 0
-    if i >= minlen - 1:
-        key = bytes(hist[i - minlen + 1:i + 1])
-        if not mlen and key in mtab:
-            mptr = mtab[key]
-            mlen = 1
-            while mlen < 32 and mptr - mlen > 0 and hist[mptr - mlen - 1] == hist[i - mlen]:
-                mlen += 1
-        mtab[key] = i + 1
-    if not mlen:
-        return mtab, mptr, mlen, 65536
-    bucket = mlen if mlen < 16 else (16 + (mlen >> 3) if mlen < 256 else 48)
-    return mtab, mptr, mlen, hist[mptr] | (bucket << 8)
+        match_length = 0
+    if position >= min_length - 1:
+        key = bytes(history[position - min_length + 1:position + 1])
+        if not match_length and key in match_table:
+            match_pointer = match_table[key]
+            match_length = 1
+            while (match_length < 32 and match_pointer - match_length > 0
+                   and history[match_pointer - match_length - 1]
+                   == history[position - match_length]):
+                match_length += 1
+        match_table[key] = position + 1
+    if not match_length:
+        return match_table, match_pointer, match_length, 65536
+    if match_length < 16:
+        bucket = match_length
+    elif match_length < 256:
+        bucket = 16 + (match_length >> 3)
+    else:
+        bucket = 48
+    return match_table, match_pointer, match_length, history[match_pointer] | (bucket << 8)
 
 
 def reference_encode(codec, data):
-    enc = BinaryEncoder()
-    reference_run(codec, bytearray(data), len(data), enc, None)
-    return enc.finish()
+    encoder = BinaryEncoder()
+    reference_run(codec, bytearray(data), len(data), encoder, None)
+    return encoder.finish()
 
 
 def reference_decode(codec, payload, n):
-    hist = bytearray(n)
-    reference_run(codec, hist, n, None, BinaryDecoder(payload))
-    return bytes(hist)
+    history = bytearray(n)
+    reference_run(codec, history, n, None, BinaryDecoder(payload))
+    return bytes(history)
 
 
 if __name__ == "__main__":

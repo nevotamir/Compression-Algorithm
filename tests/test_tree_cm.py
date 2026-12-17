@@ -45,10 +45,10 @@ class TreeCodecRoundTrip(unittest.TestCase):
         text = " ".join(rng.choice(words) for _ in range(1500)).encode()
         # Fibonacci-like counts force Huffman codes longer than MAX_CODE_LEN.
         skewed = bytearray()
-        a, b = 1, 1
-        for sym in range(24):
-            skewed += bytes([sym]) * a
-            a, b = b, min(a + b, 3000)
+        count, next_count = 1, 1
+        for symbol in range(24):
+            skewed += bytes([symbol]) * count
+            count, next_count = next_count, min(count + next_count, 3000)
         rng.shuffle(skewed)
         return [b"", b"x", b"\x00" * 300, b"ab" * 200, bytes(range(256)) * 3,
                 bytes(rng.randrange(256) for _ in range(3000)), text, bytes(skewed)]
@@ -61,10 +61,10 @@ class TreeCodecRoundTrip(unittest.TestCase):
             dict(apm_rate=7, context_modes=(BOTH << 0) | (INDIRECT << 4),
                  counter_limits=[255, 20, 5, 30, 30]),
         ]
-        for kw in variants:
-            codec = TreeContextMixCodec(TEXT_CONTEXTS, table_bits=16, **kw)
+        for options in variants:
+            codec = TreeContextMixCodec(TEXT_CONTEXTS, table_bits=16, **options)
             for data in self.inputs():
-                with self.subTest(kw=kw, n=len(data)):
+                with self.subTest(options=options, length=len(data)):
                     self.check(codec, data)
 
     def test_record_contexts(self):
@@ -72,7 +72,8 @@ class TreeCodecRoundTrip(unittest.TestCase):
                                      [(POS, 2), (MEAN, 2 + (32 << 8))]],
                                     table_bits=16, apm_rate=7, previous_byte_mixer=1)
         rng = random.Random(9)
-        data = bytes(b for _ in range(2000) for b in (0, 48 * rng.randrange(4) + rng.randrange(3)))
+        data = bytes(byte for _ in range(2000)
+                     for byte in (0, 48 * rng.randrange(4) + rng.randrange(3)))
         self.check(codec, data)
 
     def test_primer_helps_english(self):
@@ -84,33 +85,33 @@ class TreeCodecRoundTrip(unittest.TestCase):
 
     def test_header_round_trip(self):
         codec = TreeContextMixCodec(TEXT_CONTEXTS, counter_limits=[30, 30, 20, 10, 60],
-                                    learning_rate=5,
-                                    apm_rate=6, match_min_length=5, primer=2, previous_byte_mixer=1,
-                                    context_modes=INDIRECT << 8, skip_threshold=60)
+                                    learning_rate=5, apm_rate=6, match_min_length=5, primer=2,
+                                    previous_byte_mixer=1, context_modes=INDIRECT << 8,
+                                    skip_threshold=60)
         out = bytearray()
         codec.write_params(out)
-        back, pos = TreeContextMixCodec.read_params(bytes(out), 0)
+        read_back, pos = TreeContextMixCodec.read_params(bytes(out), 0)
         self.assertEqual(pos, len(out))
-        self.assertEqual(vars(back), vars(codec))
+        self.assertEqual(vars(read_back), vars(codec))
 
 
 class HuffmanTree(unittest.TestCase):
     def test_length_limit_and_prefix_code(self):
         counts = [0] * 256
-        a, b = 1, 1
-        for sym in range(40):
-            counts[sym] = a
-            a, b = b, a + b
-        lens = huffman_lengths(counts)
-        self.assertLessEqual(max(lens), MAX_CODE_LEN)
-        self.assertEqual(sum(2.0 ** -l for l in lens if l), 1.0)  # complete code
-        child, codes = build_tree(lens)
-        for sym in range(40):
+        count, next_count = 1, 1
+        for symbol in range(40):
+            counts[symbol] = count
+            count, next_count = next_count, count + next_count
+        code_lengths = huffman_lengths(counts)
+        self.assertLessEqual(max(code_lengths), MAX_CODE_LEN)
+        # Kraft sum 1: a complete prefix code
+        self.assertEqual(sum(2.0 ** -length for length in code_lengths if length), 1.0)
+        child, codes = build_tree(code_lengths)
+        for symbol in range(40):
             node = 0
-            for bit in codes[sym]:
-                nxt = child[2 * node + bit]
-                node = nxt
-            self.assertEqual(~node, sym)
+            for bit in codes[symbol]:
+                node = child[2 * node + bit]
+            self.assertEqual(~node, symbol)
 
 
 # ---- Functions ---- #
