@@ -44,6 +44,7 @@ Goal: the smallest possible compressed output on the four course sample files.
 - Tests: `uv run python -m unittest discover -s tests`. Sizes and times: `uv run python scripts/report_sizes.py [--lengths]`.
 - Space saved per sample (original, compressed, bytes and % saved, total): `uv run python tests/test_compression.py`. Also runs in the unittest suite and fails if a sample does not round-trip or grows.
 - Timing profile per sample and per stage (analyze, plan probes, transforms, codec, pack): `uv run python tests/test_timings.py [--fine] [--repeat N] [--cprofile]`. Also runs in the unittest suite and fails if any sample's encode+decode reaches 5 s.
+- Runtime variation over repeated runs (min/median/mean/max/stdev per sample, worst run vs 5 s): `uv run python scripts/runtime_loop.py [-n N] [--fresh] [--runs] [--csv F]`. `--fresh` runs each encode and decode in a new process, like the grader.
 
 ## Dev setup
 - Python 3.12 managed by [uv](https://docs.astral.sh/uv/): `uv sync`, then `uv run python ...`.
