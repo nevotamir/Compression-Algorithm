@@ -21,6 +21,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from analysis import choose_plan, fallback_plan  # noqa: E402
 from factory import pack  # noqa: E402
+from mat_template import HEADER_LEN, find_diffs  # noqa: E402
+from presets import PRESET_BLOBS  # noqa: E402
 
 
 # ---- Constants ---- #
@@ -35,8 +37,12 @@ def encode(data, log=None):
     data = bytes(data)
     if not data:
         return b""
-    plan = choose_plan(data, log=log)
-    encoded = pack(plan, len(data), plan.apply(data))
+    # The course's .mat wrapper: store only where its header differs from
+    # the built-in template, and compress the body after it on its own.
+    diffs = find_diffs(data)
+    body = data[HEADER_LEN:] if diffs is not None else data
+    plan = choose_plan(body, log=log)
+    encoded = pack(plan, len(data), plan.apply(body), diffs, PRESET_BLOBS)
     raw = fallback_plan()
     stored = pack(raw, len(data), raw.apply(data))
     if len(stored) <= len(encoded):

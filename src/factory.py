@@ -9,13 +9,18 @@ Description:
     A *plan* is what the analyzer decides for one input: a list of transforms
     followed by one codec. The encoded file is
 
-        varint  original length n        (the empty input encodes to b"")
-        varint  number of transforms
-        per transform: varint id, then its parameters
-        varint  codec id, then its parameters
+        varint  2 * original length n + w   (the empty input encodes to b"")
+        if w == 1: the .mat header differences (mat_template.write_diffs);
+                   the plan then covers only the n - 192 bytes after it
+        plan:   either one varint PRESET_BASE + k (the k-th preset plan),
+                or  varint number of transforms
+                    per transform: varint id, then its parameters
+                    varint codec id, then its parameters
         payload produced by the codec (runs to the end of the file)
 
     so the decoder can rebuild the exact plan with ``read_plan`` and undo it.
+    Preset plans (presets.py) are the plans the analyzer picks for common
+    inputs; naming one by its number saves the ~30 bytes of its parameters.
     To add a new codec or transform: subclass ``Codec``/``Transform``, give it a
     fresh id, and register it below.
 """
@@ -25,6 +30,7 @@ Description:
 from bitio import read_varint, write_varint
 from cm_codec import ContextMixCodec
 from jpeg_codec import JpegCodec
+from mat_template import read_diffs, write_diffs
 from raw_codec import RawCodec
 from tiff_transform import TiffOffsetsTransform
 from transforms import DeltaTransform, LaneSplitTransform
@@ -35,6 +41,9 @@ from transforms import DeltaTransform, LaneSplitTransform
 CODECS = {cls.codec_id: cls for cls in (RawCodec, ContextMixCodec, JpegCodec)}
 TRANSFORMS = {cls.transform_id: cls for cls in (DeltaTransform, LaneSplitTransform,
                                                 TiffOffsetsTransform)}
+
+# Plan sections starting with a count at least this large name a preset.
+PRESET_BASE = 64
 
 
 # ---- Classes ---- #
@@ -105,16 +114,39 @@ def read_plan(buf, pos):
     return Plan(codec, transforms), pos
 
 
-def pack(plan, n, payload):
+def plan_bytes(plan):
     out = bytearray()
-    write_varint(out, n)
     plan.write(out)
+    return bytes(out)
+
+
+def pack(plan, n, payload, diffs=None, presets=()):
+    """Container bytes. ``diffs``: .mat header differences when the plan
+    codes only the body; ``presets``: plan_bytes of the preset plans."""
+    out = bytearray()
+    write_varint(out, (n << 1) | (diffs is not None))
+    if diffs is not None:
+        write_diffs(out, diffs)
+    blob = plan_bytes(plan)
+    if blob in presets:
+        write_varint(out, PRESET_BASE + presets.index(blob))
+    else:
+        out += blob
     out += payload
     return bytes(out)
 
 
-def unpack(encoded):
-    """Returns (plan, n, payload)."""
-    n, pos = read_varint(encoded, 0)
-    plan, pos = read_plan(encoded, pos)
-    return plan, n, encoded[pos:]
+def unpack(encoded, presets=()):
+    """Returns (plan, n, payload, diffs); diffs is None without a .mat header."""
+    v, pos = read_varint(encoded, 0)
+    n = v >> 1
+    diffs = None
+    if v & 1:
+        diffs, pos = read_diffs(encoded, pos)
+    count, after = read_varint(encoded, pos)
+    if count >= PRESET_BASE:
+        plan, _ = read_plan(presets[count - PRESET_BASE], 0)
+        pos = after
+    else:
+        plan, pos = read_plan(encoded, pos)
+    return plan, n, encoded[pos:], diffs

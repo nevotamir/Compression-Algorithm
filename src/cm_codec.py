@@ -10,8 +10,12 @@ Description:
          own table. The slot holds an adaptive probability that the next bit is 1.
       2. A *mixer* combines all those probabilities in the logistic domain with
          learned weights (one weight set per partial-byte state).
-      3. The binary arithmetic coder codes the bit with the mixed probability.
-      4. Every table slot and every mixer weight is updated with the real bit.
+      3. Optional APM (adaptive probability map, also called SSE): a table
+         indexed by the partial byte (and optionally the previous byte) and by
+         the mixed probability's bucket maps it to a corrected probability,
+         learned from what actually happened; final p = (p + 3 * apm) / 4.
+      4. The binary arithmetic coder codes the bit with the final probability.
+      5. Every table slot, mixer weight and APM cell is updated with the real bit.
     The decoder runs the identical model, so it sees identical probabilities.
 
     A context is a list of *atoms*; the atom values are hashed together:
@@ -22,6 +26,13 @@ Description:
       (WORD, 0)   hash of the letters of the current word (text)
       (GRAD, w)   clamp(W + N - NW) for an image of width w (gradient predictor)
       (AVG, w)    (W + N) // 2 for an image of width w
+      (MATCH, m)  match model: the byte that followed the last occurrence of
+                  the previous m bytes, plus how long the match has lasted
+                  (long repeats such as wiki markup become nearly free)
+      (QBYTE, a)  byte d = a >> 3 positions back, shifted right by a & 7 bits
+                  (a coarse version, so pairs of them do not dilute the stats)
+      (MEAN, a)   4 x mean of the last a >> 8 bytes, a & 255 apart (the local
+                  level of a slowly varying signal)
     The analyzer chooses the context list per file; the list is stored in the
     header, so the decoder builds the same model.
 
@@ -47,8 +58,8 @@ from rangecoder import BinaryDecoder, BinaryEncoder
 # ---- Constants ---- #
 
 # Context atom kinds (stored in the header, so never renumber them).
-ORDER, BYTE, POS, WORD, GRAD, AVG = range(6)
-ATOM_NAMES = ("ORDER", "BYTE", "POS", "WORD", "GRAD", "AVG")
+ORDER, BYTE, POS, WORD, GRAD, AVG, MATCH, QBYTE, MEAN = range(9)
+ATOM_NAMES = ("ORDER", "BYTE", "POS", "WORD", "GRAD", "AVG", "MATCH", "QBYTE", "MEAN")
 
 # Interpolation points of squash(d) = 4096 / (1 + e^(-d/256)), as in lpaq1.
 # Integer only, so encoder and decoder agree on every platform.
@@ -71,12 +82,13 @@ _TABLE_CACHE = []  # [stretch, squash] once built
 class ContextMixCodec(Codec):
     codec_id = 1
 
-    def __init__(self, contexts, table_bits=22, limit=30, lr=6):
+    def __init__(self, contexts, table_bits=22, limit=30, lr=6, apm=0):
         # contexts: list of contexts, each a list of (kind, arg) atoms
         self.contexts = [tuple(tuple(a) for a in c) for c in contexts]
         self.table_bits = table_bits
         self.limit = limit  # max counter count (caps adaptation slowness)
         self.lr = lr        # mixer learning rate
+        self.apm = apm      # 0: no APM stage, else rate | (context order << 4)
 
     # ---- header ------------------------------------------------------------
     def write_params(self, out):
@@ -89,6 +101,7 @@ class ContextMixCodec(Codec):
             for kind, arg in ctx:
                 write_varint(out, kind)
                 write_varint(out, arg)
+        write_varint(out, self.apm)
 
     @classmethod
     def read_params(cls, buf, pos):
@@ -105,7 +118,8 @@ class ContextMixCodec(Codec):
                 arg, pos = read_varint(buf, pos)
                 ctx.append((kind, arg))
             contexts.append(ctx)
-        return cls(contexts, table_bits, limit, lr), pos
+        apm, pos = read_varint(buf, pos)
+        return cls(contexts, table_bits, limit, lr, apm), pos
 
     def describe(self):
         return " ".join(
@@ -128,18 +142,23 @@ class ContextMixCodec(Codec):
         """Code (enc) or decode (dec) n bytes through a generated kernel."""
         nc = len(self.contexts)
         mask = (1 << self.table_bits) - 1
+        stretch, squash = logistic_tables()
         # Each slot: 16-bit probability << 6 | 6-bit update count.
         tables = [array('i', [2048 << 10]) * (mask + 1) for _ in range(nc)]
         weights = [[(1 << 16) * 3 // 10] * nc for _ in range(256)]
-        stretch, squash = logistic_tables()
+        apm_table = None
+        if self.apm:
+            row = array('i', [squash[min(4095, (j - 16) * 128 + 2048)] * 16
+                              for j in range(33)])
+            apm_table = row * (256 * 256 if self.apm >> 4 else 256)
         # Per-c0 part of the slot index, already masked:
         # (h + c0 * K) & mask == ((h & mask) + ((c0 * K) & mask)) & mask.
         cmul = [(c0 * 0x9E3779B1) & mask for c0 in range(256)]
         # Counter count after one more update, as an increment (0 or 1).
         inc = [1 if cnt < self.limit else 0 for cnt in range(64)]
-        kernel = build_kernel(self.contexts, enc is not None)
+        kernel = build_kernel(self.contexts, enc is not None, self.apm)
         args = (hist, n, tables, weights, stretch, squash, cmul, RATE, inc,
-                self.lr, mask)
+                self.lr, mask, apm_table)
         if enc is not None:
             x1, x2 = kernel(*args, enc.x1, enc.x2, enc.out)
             enc.x1, enc.x2 = x1, x2
@@ -208,6 +227,16 @@ def _atom_code(kind, arg):
         return ["v = i %% %d" % arg]
     if kind == WORD:
         return ["v = word"]
+    if kind == MATCH:
+        return ["v = mv"]
+    if kind == QBYTE:
+        d, shift = arg >> 3, arg & 7
+        return ["v = (hist[i - %d] >> %d) if i >= %d else 256" % (d, shift, d)]
+    if kind == MEAN:
+        # 4 x the mean of the last `count` bytes `stride` apart (a local level)
+        stride, count = arg & 255, arg >> 8
+        return ["v = (sum(hist[i - %d:i:%d]) << 2) // %d if i >= %d else 1024"
+                % (stride * count, stride, count, stride * count)]
     if kind == GRAD or kind == AVG:
         lines = ["w_ = hist[i - 1] if i >= 1 else 0",
                  "n_ = hist[i - %d] if i >= %d else w_" % (arg, arg)]
@@ -219,7 +248,7 @@ def _atom_code(kind, arg):
     raise ValueError("unknown context atom %d" % kind)
 
 
-def _bit_code(nc, j, encoding):
+def _bit_code(nc, j, encoding, apm):
     """Statements that model and code bit j (7 = most significant) of the
     current byte, then update every counter and mixer weight."""
     ks = range(nc)
@@ -234,13 +263,32 @@ def _bit_code(nc, j, encoding):
           "    dot = 2047",
           "elif dot < -2047:",
           "    dot = -2047",
-          "pr = squash[dot + 2048]",
-          "xmid = x1 + ((x2 - x1) >> 12) * pr"]
+          "pr = squash[dot + 2048]"]
+    if apm:
+        # Secondary estimation: refine pr by an order-1 table indexed by
+        # (previous byte, partial byte, pr bucket), interpolating 2 buckets.
+        L += ["sa = stretch[pr] + 2048",
+              "wa = sa & 127",
+              "ia = abase + c0 * 33 + (sa >> 7)",
+              "pa = (at[ia] * (128 - wa) + at[ia + 1] * wa) >> 11",
+              "pf = (pr + 3 * pa) >> 2",
+              "if pf < 1:",
+              "    pf = 1",
+              "elif pf > 4095:",
+              "    pf = 4095",
+              "ia += wa >> 6",
+              "xmid = x1 + ((x2 - x1) >> 12) * pf"]
+    else:
+        L.append("xmid = x1 + ((x2 - x1) >> 12) * pr")
     L.append("if byte & %d:" % (1 << j) if encoding else "if x <= xmid:")
 
     def learn(bit):
         out = ["x2 = xmid" if bit else "x1 = xmid + 1",
                "err = %s * lr" % ("(4096 - pr)" if bit else "-pr")]
+        if apm:
+            rate = apm & 15
+            target = (1 << 16) + (1 << rate) - 2 if bit else 0
+            out.append("at[ia] += (%d - at[ia]) >> %d" % (target, rate))
         for k in ks:
             out.append("ws[%d] += (s%d * err) >> 14" % (k, k))
         for k in ks:
@@ -264,7 +312,34 @@ def _bit_code(nc, j, encoding):
     return L
 
 
-def kernel_source(contexts, encoding):
+def _match_update(minlen):
+    """Statements run after each byte to follow the longest recent repeat.
+
+    mtab maps a hash of the last `minlen` bytes to the position after them.
+    While the byte at mptr keeps matching, the match grows; otherwise it is
+    looked up again. mv (the MATCH atom) is the byte the match predicts plus
+    its length bucket, or 1 << 16 when there is no match."""
+    return ["if mlen and hist[mptr] == byte:",
+            "    mlen += 1",
+            "    mptr += 1",
+            "else:",
+            "    mlen = 0",
+            "if i >= %d:" % (minlen - 1),
+            "    mh = hist[i - %d:i + 1]" % (minlen - 1),
+            "    mh = int.from_bytes(mh, 'little')",
+            "    if not mlen:",
+            "        mptr = mtab.get(mh, 0)",
+            "        if mptr:",
+            "            mlen = 1",
+            "            while mlen < 32 and mptr - mlen > 0 and "
+            "hist[mptr - mlen - 1] == hist[i - mlen]:",
+            "                mlen += 1",
+            "    mtab[mh] = i + 1",
+            "mv = (hist[mptr] | ((mlen if mlen < 16 else 16 + (mlen >> 3)) << 8)) "
+            "if mlen else 65536"]
+
+
+def kernel_source(contexts, encoding, apm=0):
     """Python source of a coder specialised to one context list.
 
     The generic model loops over contexts and bits and calls the arithmetic
@@ -275,8 +350,10 @@ def kernel_source(contexts, encoding):
     so encoder and decoder still produce bit-identical results."""
     nc = len(contexts)
     has_word = any(k == WORD for c in contexts for k, _ in c)
+    match_min = [a for c in contexts for k, a in c if k == MATCH]
+    match_min = max(match_min) if match_min else 0
     head = ("def kernel(hist, n, tables, weights, stretch, squash, cmul, rate, "
-            "inc, lr, mask, %s):" % ("x1, x2, out" if encoding else "x, buf, pos"))
+            "inc, lr, mask, at, %s):" % ("x1, x2, out" if encoding else "x, buf, pos"))
     L = []
     for k in range(nc):
         L.append("t%d = tables[%d]" % (k, k))
@@ -286,6 +363,8 @@ def kernel_source(contexts, encoding):
         L += ["x1 = 0", "x2 = 4294967295",
               "next_byte = chain(buf[pos:], repeat(255)).__next__"]
     L += ["word = 0", "for i in range(n):"]
+    if match_min:
+        L[-1:-1] = ["mptr = 0", "mlen = 0", "mv = 1 << 16", "mtab = {}"]
     body = []
     for ci, ctx in enumerate(contexts):
         h = (ci + 1) * 0x2545F4914F6CDD1D
@@ -294,14 +373,19 @@ def kernel_source(contexts, encoding):
             body += _atom_code(kind, arg)
             body.append("h = ((h ^ v) * %d + %d) & %d" % (HASH_MUL, kind, MASK64))
         body.append("H%d = ((h >> 20) ^ (h >> 41)) & mask" % ci)
+    if apm:
+        # apm = rate | order << 4: order 1 uses the previous byte as context
+        body.append("abase = (hist[i - 1] if i else 0) * 8448" if apm >> 4 else "abase = 0")
     if encoding:
         body.append("byte = hist[i]")
     body.append("c0 = 1")
     for j in range(7, -1, -1):
-        body += _bit_code(nc, j, encoding)
+        body += _bit_code(nc, j, encoding, apm)
     body.append("byte = c0 & 255")
     if not encoding:
         body.append("hist[i] = byte")
+    if match_min:
+        body += _match_update(match_min)
     if has_word:
         body += ["if 65 <= byte <= 90:",
                  "    byte += 32",
@@ -314,8 +398,9 @@ def kernel_source(contexts, encoding):
     return "\n".join([head] + ["    " + s for s in L]) + "\n"
 
 
-def build_kernel(contexts, encoding):
+def build_kernel(contexts, encoding, apm=0):
     """Compiles kernel_source at run time and returns the kernel function."""
     namespace = {"chain": chain, "repeat": repeat}
-    exec(compile(kernel_source(contexts, encoding), "<cm-kernel>", "exec"), namespace)
+    exec(compile(kernel_source(contexts, encoding, apm), "<cm-kernel>", "exec"),
+         namespace)
     return namespace["kernel"]

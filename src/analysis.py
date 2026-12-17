@@ -26,11 +26,10 @@ import struct
 from collections import Counter
 from operator import sub
 
-from cm_codec import AVG, BYTE, GRAD, ORDER, POS, WORD, ContextMixCodec
+from cm_codec import ORDER, POS, ContextMixCodec
 from factory import Plan
-from jpeg_codec import JpegCodec
+from presets import image_plan, jpeg_plan, text_plan, words_plan
 from raw_codec import RawCodec
-from tiff_transform import TiffOffsetsTransform
 from transforms import DeltaTransform, LaneSplitTransform
 
 
@@ -214,32 +213,23 @@ def analyze(data):
 def candidate_plans(prof):
     """Plans worth trying for this profile, best guess first.
 
-    Each context costs roughly 0.3 s per direction on 64 KB in CPython, so
-    plans use at most 3 contexts to stay well inside the 5 s limit."""
+    The plans for text, 16-bit words, 8-bit images and JPEG come from
+    presets.py (one candidate each, so no probe is needed). Each context
+    costs roughly 0.2 s per direction on 64 KB in CPython."""
     h = prof.header_len
     cm = ContextMixCodec
     plans = []
     if prof.kind == "text":
-        plans.append(Plan(cm([[(ORDER, 1)], [(ORDER, 3)], [(WORD, 0)]]), name="text"))
-        plans.append(Plan(cm([[(ORDER, 1)], [(ORDER, 2)], [(ORDER, 3)]]), name="text-orders"))
+        plans.append(text_plan())
     elif prof.kind == "words":
         w = prof.word_size
-        plans.append(Plan(cm([[(POS, w), (BYTE, 1)], [(POS, w), (ORDER, w)],
-                              [(POS, w), (BYTE, w)]]), name="words"))
+        plans.append(words_plan(w))
         plans.append(Plan(cm([[(POS, w)], [(POS, w), (ORDER, 1)], [(POS, w), (ORDER, 2)]]),
                           [LaneSplitTransform(w, h)], name="words-lanes"))
     elif prof.kind == "image8":
-        w = prof.width
-        plans.append(Plan(cm([[(BYTE, 1)], [(BYTE, w)], [(GRAD, w)]]), name="image"))
-        plans.append(Plan(cm([[(ORDER, 1)], [(BYTE, w)], [(BYTE, 1), (BYTE, w)]]),
-                          [DeltaTransform(1, h)], name="image-delta"))
+        plans.append(image_plan(prof.width))
     elif prof.kind == "jpeg":
-        # JPEG recompression: scans are modelled as DCT coefficients, the
-        # remaining bytes (TIFF tables, JPEG headers) by a small byte model.
-        # The TIFF tile offset table becomes zeros with TiffOffsetsTransform.
-        rest = cm([[(ORDER, 2)], [(BYTE, 4)], [(POS, 4), (BYTE, 4)]])
-        transforms = [TiffOffsetsTransform(h)] if prof.tiff else []
-        plans.append(Plan(JpegCodec(rest), transforms, name="jpeg"))
+        plans.append(jpeg_plan(h, prof.tiff))
     elif prof.kind == "random":
         # Already-compressed data: keep the model cheap, raw fallback guards it.
         plans.append(Plan(cm([[(ORDER, 1)], [(ORDER, 2)]]), name="binary-light"))

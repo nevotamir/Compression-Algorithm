@@ -21,10 +21,13 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "src"))
 
 from analysis import PROBE_TABLE_BITS, _probe_version, analyze, choose_plan  # noqa: E402
-from cm_codec import AVG, BYTE, GRAD, ORDER, POS, WORD, ContextMixCodec  # noqa: E402
+from cm_codec import (AVG, BYTE, GRAD, MATCH, MEAN, ORDER, POS, QBYTE, WORD,  # noqa: E402
+                      ContextMixCodec)
 from decode import decode  # noqa: E402
 from encode import encode  # noqa: E402
-from factory import Plan, pack, unpack  # noqa: E402
+from factory import Plan, pack, plan_bytes, unpack  # noqa: E402
+from mat_template import find_diffs, template  # noqa: E402
+from presets import PRESET_BLOBS, PRESET_PLANS  # noqa: E402
 from transforms import DeltaTransform, LaneSplitTransform  # noqa: E402
 
 
@@ -64,6 +67,32 @@ class EdgeCases(unittest.TestCase):
         for n in (1, 2, 3, 7, 100, 1000):
             data = bytes(rng.choice(b"abcab\x00\x01") for _ in range(n))
             self.check(data)
+
+
+class MatWrapper(unittest.TestCase):
+    """Inputs with the course's .mat header: only the header differences are
+    stored, the body is compressed on its own."""
+
+    def test_wrapped_bodies(self):
+        rng = random.Random(8)
+        for body_len in (0, 1, 5, 300, 4000):
+            body = bytes(rng.choice(b"the cat sat ") for _ in range(body_len))
+            head = template(body_len)
+            head[63:70] = b"9 10:11"  # a different timestamp
+            data = bytes(head) + body
+            self.assertIsNotNone(find_diffs(data))
+            enc = encode(data)
+            self.assertEqual(decode(enc), data)
+
+    def test_not_wrapped(self):
+        data = b"MATLAB 5.0 MAT-file" + bytes(range(256)) * 2
+        self.assertIsNone(find_diffs(data))
+        self.assertEqual(decode(encode(data)), data)
+
+    def test_header_cost_is_small(self):
+        body = b"abc" * 100
+        data = bytes(template(len(body))) + body
+        self.assertLess(len(encode(data)), len(encode(body)) + 4)
 
 
 class SyntheticKinds(unittest.TestCase):
@@ -107,14 +136,23 @@ class Components(unittest.TestCase):
         rng = random.Random(7)
         data = bytes(rng.choice(b"\x00\x10\x11abc") for _ in range(2500))
         ctxs = [[], [(ORDER, 2)], [(ORDER, 9)], [(BYTE, 3)], [(POS, 4), (BYTE, 1)],
-                [(WORD, 0)], [(GRAD, 50)], [(AVG, 50)]]
-        plan = Plan(ContextMixCodec(ctxs, table_bits=16, limit=10, lr=3),
+                [(WORD, 0)], [(GRAD, 50)], [(AVG, 50)], [(MATCH, 4)], [(QBYTE, 8 + 3)],
+                [(MEAN, 2 + (8 << 8))]]
+        plan = Plan(ContextMixCodec(ctxs, table_bits=16, limit=10, lr=3, apm=6 + 16),
                     [DeltaTransform(2, 5), LaneSplitTransform(2, 1)])
         packed = pack(plan, len(data), plan.apply(data))
-        plan2, n, payload = unpack(packed)
+        plan2, n, payload, _ = unpack(packed)
         self.assertEqual(n, len(data))
         self.assertEqual(plan2.codec.contexts, plan.codec.contexts)
+        self.assertEqual(plan2.codec.apm, plan.codec.apm)
         self.assertEqual(plan2.undo(payload, n), data)
+
+    def test_presets_are_one_byte(self):
+        for k, plan in enumerate(PRESET_PLANS):
+            packed = pack(plan, 10, b"", None, PRESET_BLOBS)
+            self.assertEqual(len(packed), 2)
+            plan2, n, _, _ = unpack(packed, PRESET_BLOBS)
+            self.assertEqual(plan_bytes(plan2), PRESET_BLOBS[k])
 
     def test_fresh_process_decode(self):
         """The decoder must work from the bytes alone, in a new process."""
