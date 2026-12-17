@@ -38,6 +38,7 @@ Goal: the smallest possible compressed output on the four course sample files.
 - `transforms.py`: Delta(stride), LaneSplit(width). `rangecoder.py`: binary arithmetic coder. `bitio.py`: varints.
 - Code must stay Python 3.8 compatible and stdlib only.
 - Tests: `uv run python -m unittest discover -s tests`. Sizes and times: `uv run python scripts/report_sizes.py [--lengths]`.
+- Space saved per sample (original, compressed, bytes and % saved, total): `uv run python tests/test_compression.py`. Also runs in the unittest suite and fails if a sample does not round-trip or grows.
 - Timing profile per sample and per stage (analyze, plan probes, transforms, codec, pack): `uv run python tests/test_timings.py [--fine] [--repeat N] [--cprofile]`. Also runs in the unittest suite and fails if any sample's encode+decode reaches 5 s.
 
 ## Dev setup
