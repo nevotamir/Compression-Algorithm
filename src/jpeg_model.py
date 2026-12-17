@@ -40,7 +40,7 @@ from jpeg_format import ZIGZAG
 
 # Counter update: the n-th update moves p by 1/(n + 1.6) of the error, up to
 # a limit, so rare contexts learn fast and frequent ones settle.
-COUNT_LIMIT = 60
+COUNT_LIMIT = 127
 RATE = [int(65536 / (n + 1.6)) for n in range(COUNT_LIMIT + 1)]
 MIX_LR = 6
 W_INIT = (1 << 16) * 3 // 10
