@@ -6,7 +6,13 @@ Description:
     Binary arithmetic coder (carry-less, 32-bit, as in lpaq1).
 
     Probabilities are 12-bit integers: p = P(bit == 1) * 4096, 1 <= p <= 4095.
-    The encoder and decoder are kept tiny so that model code can inline them.
+    The coder keeps an interval [low, high] of 32-bit numbers. Each bit splits
+    the interval at ``middle`` in proportion to p and keeps the half the bit
+    falls in. Once low and high agree on their top byte, that byte is final:
+    the encoder writes it and both sides shift it out.
+
+    The encoder and decoder are kept tiny so that model code can inline them
+    (cm_codec and tree_cm copy these steps into their generated kernels).
 """
 
 # ---- Imports ---- #
@@ -18,33 +24,33 @@ Description:
 # ---- Classes ---- #
 
 class BinaryEncoder(object):
-    __slots__ = ("x1", "x2", "out")
+    __slots__ = ("low", "high", "out")
 
     def __init__(self):
-        self.x1 = 0
-        self.x2 = 0xFFFFFFFF
+        self.low = 0
+        self.high = 0xFFFFFFFF
         self.out = bytearray()
 
     def encode(self, bit, p):
-        x1 = self.x1
-        x2 = self.x2
-        xmid = x1 + ((x2 - x1) >> 12) * p
+        low = self.low
+        high = self.high
+        middle = low + ((high - low) >> 12) * p
         if bit:
-            x2 = xmid
+            high = middle
         else:
-            x1 = xmid + 1
-        while not ((x1 ^ x2) & 0xFF000000):
-            self.out.append(x2 >> 24)
-            x1 = (x1 << 8) & 0xFFFFFFFF
-            x2 = ((x2 << 8) & 0xFFFFFFFF) | 0xFF
-        self.x1 = x1
-        self.x2 = x2
+            low = middle + 1
+        while not ((low ^ high) & 0xFF000000):
+            self.out.append(high >> 24)
+            low = (low << 8) & 0xFFFFFFFF
+            high = ((high << 8) & 0xFFFFFFFF) | 0xFF
+        self.low = low
+        self.high = high
 
     def finish(self):
         # One byte is enough: the decoder pads missing input with 0xFF, so the
-        # value it sees is (x1 >> 24) followed by 0xFF..., which lies inside
-        # [x1, x2] because x1 and x2 differ in their top byte.
-        self.out.append(self.x1 >> 24)
+        # value it sees is (low >> 24) followed by 0xFF..., which lies inside
+        # [low, high] because low and high differ in their top byte.
+        self.out.append(self.low >> 24)
         out = self.out
         # Trailing 0xFF bytes are implied by the decoder's padding.
         end = len(out)
@@ -54,19 +60,19 @@ class BinaryEncoder(object):
 
 
 class BinaryDecoder(object):
-    __slots__ = ("x1", "x2", "x", "buf", "pos")
+    __slots__ = ("low", "high", "code", "buf", "pos")
 
     def __init__(self, buf, pos=0):
         self.buf = buf
         self.pos = pos
-        self.x1 = 0
-        self.x2 = 0xFFFFFFFF
-        x = 0
+        self.low = 0
+        self.high = 0xFFFFFFFF
+        code = 0
         for _ in range(4):
-            x = (x << 8) | self._next()
-        self.x = x
+            code = (code << 8) | self._next_byte()
+        self.code = code  # the next 32 bits of the coded stream
 
-    def _next(self):
+    def _next_byte(self):
         pos = self.pos
         self.pos = pos + 1
         if pos < len(self.buf):
@@ -74,21 +80,21 @@ class BinaryDecoder(object):
         return 0xFF
 
     def decode(self, p):
-        x1 = self.x1
-        x2 = self.x2
-        xmid = x1 + ((x2 - x1) >> 12) * p
-        if self.x <= xmid:
+        low = self.low
+        high = self.high
+        middle = low + ((high - low) >> 12) * p
+        if self.code <= middle:
             bit = 1
-            x2 = xmid
+            high = middle
         else:
             bit = 0
-            x1 = xmid + 1
-        while not ((x1 ^ x2) & 0xFF000000):
-            x1 = (x1 << 8) & 0xFFFFFFFF
-            x2 = ((x2 << 8) & 0xFFFFFFFF) | 0xFF
-            self.x = ((self.x << 8) & 0xFFFFFFFF) | self._next()
-        self.x1 = x1
-        self.x2 = x2
+            low = middle + 1
+        while not ((low ^ high) & 0xFF000000):
+            low = (low << 8) & 0xFFFFFFFF
+            high = ((high << 8) & 0xFFFFFFFF) | 0xFF
+            self.code = ((self.code << 8) & 0xFFFFFFFF) | self._next_byte()
+        self.low = low
+        self.high = high
         return bit
 
 

@@ -45,10 +45,11 @@ Description:
 
 import heapq
 from array import array
-from itertools import chain, repeat
 
 from bitio import read_varint, write_varint
-from cm_codec import HASH_MUL, MASK64, MATCH, ORDER, WORD, _atom_code, logistic_tables
+from cm_codec import (MASK64, HASH_MUL, MATCH, ORDER, WORD, apm_rows, compile_kernel,
+                      context_hash_lines, describe_contexts, logistic_tables, read_context,
+                      range_coder_shift_lines, word_update_lines, write_context)
 from codec_base import Codec
 from primer import PRIMERS
 from rangecoder import BinaryDecoder, BinaryEncoder
@@ -66,7 +67,7 @@ PRIMER_TAIL = 4096
 # update moves the probability by 1/(n + 1.5) of the error, until the count
 # reaches the context's limit (then the rate stays fixed).
 COUNTER_RATE = [int(65536 / (n + 1.5)) for n in range(256)]
-DIRECT, INDIRECT, BOTH = range(3)  # context modes (2 bits each in `ind`)
+DIRECT, INDIRECT, BOTH = range(3)  # context modes (2 bits each in `context_modes`)
 NODE_SETS = 256          # weight sets per match state (>= number of tree nodes)
 MATCH_STATES = 4         # no match / short / medium / long match
 MATCH_BUCKETS = 64       # adaptive confidence per match length bucket
@@ -75,17 +76,22 @@ MATCH_BUCKETS = 64       # adaptive confidence per match length bucket
 # leading 1 as length marker); a per-context table maps each history to an
 # adaptive 16-bit probability, starting at (ones + 0.4) / (bits + 0.8)
 # (integer arithmetic, so every platform builds the same table).
+# HISTORY_NEXT[2 * history + bit] is the history after seeing `bit`: the bit
+# is appended and, once there are more than HISTORY_BITS bits, the oldest
+# one is dropped.
 HISTORY_BITS = 8
 HISTORY_RATE = 5
 HISTORY_NEXT = [0] * (4 << HISTORY_BITS)
 HISTORY_INIT = [1 << 15] * (2 << HISTORY_BITS)
-for _h in range(1, 2 << HISTORY_BITS):
-    _nb = _h.bit_length() - 1
-    _n1 = bin(_h).count("1") - 1
-    HISTORY_INIT[_h] = (10 * _n1 + 4) * 65535 // (10 * _nb + 8)
-for _h in range(2, 4 << HISTORY_BITS):
-    HISTORY_NEXT[_h] = _h if _h < (2 << HISTORY_BITS) else (
-        (_h & ((1 << HISTORY_BITS) - 1)) | (1 << HISTORY_BITS))
+for _history in range(1, 2 << HISTORY_BITS):
+    _bit_count = _history.bit_length() - 1
+    _one_count = bin(_history).count("1") - 1
+    HISTORY_INIT[_history] = (10 * _one_count + 4) * 65535 // (10 * _bit_count + 8)
+for _extended in range(2, 4 << HISTORY_BITS):
+    if _extended < (2 << HISTORY_BITS):
+        HISTORY_NEXT[_extended] = _extended
+    else:
+        HISTORY_NEXT[_extended] = (_extended & ((1 << HISTORY_BITS) - 1)) | (1 << HISTORY_BITS)
 
 
 # ---- Classes ---- #
@@ -93,521 +99,587 @@ for _h in range(2, 4 << HISTORY_BITS):
 class TreeContextMixCodec(Codec):
     codec_id = 3
 
-    def __init__(self, contexts, table_bits=22, limits=30, lr=6, apm_rate=7,
-                 match_min=0, primer=0, mix2=0, ind=0, skip=0):
-        self.contexts = [tuple(tuple(a) for a in c) for c in contexts]
+    def __init__(self, contexts, table_bits=22, counter_limits=30, learning_rate=6,
+                 apm_rate=7, match_min_length=0, primer=0, previous_byte_mixer=0,
+                 context_modes=0, skip_threshold=0):
+        self.contexts = [tuple(tuple(atom) for atom in context) for context in contexts]
         self.table_bits = table_bits
-        if isinstance(limits, int):
-            limits = [limits] * len(self.contexts)
-        self.limits = list(limits)  # max counter count per context (<= 255)
-        self.lr = lr
-        self.apm_rate = apm_rate  # 0: no APM stages
-        self.match_min = match_min  # 0: no direct match model
-        self.primer = primer      # 0: none, else index into primer.PRIMERS
-        self.mix2 = mix2          # 1: add a weight set chosen by the previous byte
-        self.ind = ind            # 2 bits per context: DIRECT / INDIRECT / BOTH
-        self.skip = skip          # no mixer update when the error is below skip/4096
+        if isinstance(counter_limits, int):
+            counter_limits = [counter_limits] * len(self.contexts)
+        self.counter_limits = list(counter_limits)  # max update count per context (<= 255)
+        self.learning_rate = learning_rate          # mixer learning rate
+        self.apm_rate = apm_rate                    # 0: no APM stages
+        self.match_min_length = match_min_length    # 0: no direct match model
+        self.primer = primer                        # 0: none, else PRIMER_INDEX | PRIMER_FAST bits
+        # 1: add a second mixer weight set, chosen by the previous byte
+        self.previous_byte_mixer = previous_byte_mixer
+        self.context_modes = context_modes          # 2 bits per context: DIRECT / INDIRECT / BOTH
+        # no mixer update when the error is below skip_threshold / 4096
+        self.skip_threshold = skip_threshold
 
     def modes(self):
-        return [(self.ind >> (2 * k)) & 3 for k in range(len(self.contexts))]
+        """DIRECT, INDIRECT or BOTH for each context."""
+        return [(self.context_modes >> (2 * k)) & 3 for k in range(len(self.contexts))]
 
     # ---- header ------------------------------------------------------------
     def write_params(self, out):
-        for v in (self.table_bits, self.lr, self.apm_rate,
-                  self.match_min, self.primer, self.mix2, self.ind, self.skip,
-                  len(self.contexts)):
-            write_varint(out, v)
-        for ctx, lim in zip(self.contexts, self.limits):
-            write_varint(out, lim)
-            write_varint(out, len(ctx))
-            for kind, arg in ctx:
-                write_varint(out, kind)
-                write_varint(out, arg)
+        for value in (self.table_bits, self.learning_rate, self.apm_rate,
+                      self.match_min_length, self.primer, self.previous_byte_mixer,
+                      self.context_modes, self.skip_threshold, len(self.contexts)):
+            write_varint(out, value)
+        for context, limit in zip(self.contexts, self.counter_limits):
+            write_varint(out, limit)
+            write_context(out, context)
 
     @classmethod
     def read_params(cls, buf, pos):
-        vals = []
+        values = []
         for _ in range(9):
-            v, pos = read_varint(buf, pos)
-            vals.append(v)
+            value, pos = read_varint(buf, pos)
+            values.append(value)
+        (table_bits, learning_rate, apm_rate, match_min_length, primer,
+         previous_byte_mixer, context_modes, skip_threshold, context_count) = values
         contexts = []
-        limits = []
-        for _ in range(vals[8]):
-            lim, pos = read_varint(buf, pos)
-            limits.append(lim)
-            natoms, pos = read_varint(buf, pos)
-            ctx = []
-            for _ in range(natoms):
-                kind, pos = read_varint(buf, pos)
-                arg, pos = read_varint(buf, pos)
-                ctx.append((kind, arg))
-            contexts.append(ctx)
-        return cls(contexts, vals[0], limits, *vals[1:8]), pos
+        counter_limits = []
+        for _ in range(context_count):
+            limit, pos = read_varint(buf, pos)
+            counter_limits.append(limit)
+            context, pos = read_context(buf, pos)
+            contexts.append(context)
+        codec = cls(contexts, table_bits, counter_limits, learning_rate, apm_rate,
+                    match_min_length, primer, previous_byte_mixer, context_modes,
+                    skip_threshold)
+        return codec, pos
 
     def describe(self):
-        from cm_codec import ATOM_NAMES
-        ctx = " ".join("+".join("%s%d" % (ATOM_NAMES[k], a) for k, a in c) or "ORDER0"
-                       for c in self.contexts)
-        return "tree[%s match=%d primer=%d]" % (ctx, self.match_min, self.primer)
+        return "tree[%s match=%d primer=%d]" % (describe_contexts(self.contexts),
+                                               self.match_min_length, self.primer)
 
     # ---- coding ------------------------------------------------------------
     def encode(self, data):
-        enc = BinaryEncoder()
         if not data:
             return b""
+        encoder = BinaryEncoder()
         counts = [0] * 256
-        for b in data:
-            counts[b] += 1
-        lens = huffman_lengths(counts)
-        write_lengths(enc, lens)
-        self._run(bytearray(data), len(data), lens, enc, None)
-        return enc.finish()
+        for byte in data:
+            counts[byte] += 1
+        code_lengths = huffman_lengths(counts)
+        write_lengths(encoder, code_lengths)
+        self._run(bytearray(data), len(data), code_lengths, encoder, None)
+        return encoder.finish()
 
     def decode(self, payload, n):
         if n == 0:
             return b""
-        dec = BinaryDecoder(payload)
-        lens = read_lengths(dec)
-        hist = bytearray(n)
-        return self._run(hist, n, lens, None, dec)
+        decoder = BinaryDecoder(payload)
+        code_lengths = read_lengths(decoder)
+        return self._run(bytearray(n), n, code_lengths, None, decoder)
 
-    def _run(self, data, n, lens, enc, dec):
-        child, codes = build_tree(lens)
+    def _run(self, data, n, code_lengths, encoder, decoder):
+        """Code ``data`` into ``encoder``, or decode n bytes from ``decoder``
+        and return them."""
+        child, codes = build_tree(code_lengths)
         primer = b""
         if self.primer:
-            primer = bytes(b for b in PRIMERS[self.primer & PRIMER_INDEX] if lens[b])
-        P = len(primer)
-        hist = bytearray(primer) + data
-        nc = len(self.contexts)
-        mask = (1 << self.table_bits) - 1
+            # Bytes the input does not have are not in the tree: drop them.
+            primer = bytes(byte for byte in PRIMERS[self.primer & PRIMER_INDEX]
+                           if code_lengths[byte])
+        primer_length = len(primer)
+        history = bytearray(primer) + data
+        modes = self.modes()
+        slot_mask = (1 << self.table_bits) - 1
         stretch, squash = logistic_tables()
-        init = {DIRECT: 32768 << 8, INDIRECT: 1, BOTH: (1 << 32) | (32768 << 8)}
-        tables = [array('q' if m == BOTH else 'i', [init[m]]) * (mask + 1)
-                  for m in self.modes()]
-        hmaps = [array('i', HISTORY_INIT) for _ in range(nc)]
+        initial_slot = {DIRECT: 32768 << 8, INDIRECT: 1, BOTH: (1 << 32) | (32768 << 8)}
+        tables = [array('q' if mode == BOTH else 'i', [initial_slot[mode]]) * (slot_mask + 1)
+                  for mode in modes]
+        history_maps = [array('i', HISTORY_INIT) for _ in modes]
         # Mixer inputs: one per context (two for BOTH), the match model, bias.
-        w0 = []
-        for m in self.modes():
-            w0 += [(1 << 16) * 3 // 10] * (2 if m == BOTH else 1)
-        if self.match_min:
-            w0.append((1 << 16) // 2)
-        w0.append(0)
-        weights = [w0[:] for _ in range(NODE_SETS * MATCH_STATES)]
-        nin = len(w0)
-        apm0 = apm1 = None
+        initial_weights = []
+        for mode in modes:
+            initial_weights += [(1 << 16) * 3 // 10] * (2 if mode == BOTH else 1)
+        if self.match_min_length:
+            initial_weights.append((1 << 16) // 2)
+        initial_weights.append(0)
+        weights = [initial_weights[:] for _ in range(NODE_SETS * MATCH_STATES)]
+        byte_weight_sets = [[0] * len(initial_weights) for _ in range(256)]
+        apm_by_node = apm_by_byte = None
         if self.apm_rate:
-            row = array('i', [squash[min(4095, (j - 16) * 128 + 2048)] * 16
-                              for j in range(33)])
-            apm0 = row * NODE_SETS
-            apm1 = row * (NODE_SETS * 256)
-        nmul = [((node + 1) * 0x9E3779B1) & mask for node in range(NODE_SETS)]
-        inc = [[1 if cnt < lim else 0 for cnt in range(256)] for lim in self.limits]
-        mm = [3 << 14] * MATCH_BUCKETS  # P(expected bit is right), 16 bits
-        # word hash, match pointer, match length, match table, last 8 bytes
+            apm_by_node = apm_rows(squash, NODE_SETS)
+            apm_by_byte = apm_rows(squash, NODE_SETS * 256)
+        node_hashes = [((node + 1) * 0x9E3779B1) & slot_mask for node in range(NODE_SETS)]
+        count_increments = [[1 if count < limit else 0 for count in range(256)]
+                            for limit in self.counter_limits]
+        match_confidence = [3 << 14] * MATCH_BUCKETS  # P(expected bit is right), 16 bits
+        # Carried between kernel calls (primer, then data): word hash, match
+        # pointer, match length, match table, last 8 bytes.
         state = [0, 0, 0, {}, 0]
-        wsets2 = [[0] * nin for _ in range(256)]
-        common = (hist, tables, weights, stretch, squash, nmul, COUNTER_RATE, inc,
-                  self.lr, mask, apm0, apm1, child, codes, mm, wsets2, hmaps,
-                  HISTORY_NEXT, state)
-        enc_kernel = None
-        if P or enc is not None:
-            enc_kernel = build_tree_kernel(self, True)
-        if P:
+        shared_args = (history, tables, weights, stretch, squash, node_hashes, COUNTER_RATE,
+                       count_increments, self.learning_rate, slot_mask, apm_by_node,
+                       apm_by_byte, child, codes, match_confidence, byte_weight_sets,
+                       history_maps, HISTORY_NEXT, state)
+        encode_kernel = None
+        if primer_length or encoder is not None:
+            encode_kernel = build_tree_kernel(self, True)
+        if primer_length:
             start = 0
             if self.primer & PRIMER_FAST:
                 # Fast primer: only the context tables learn the primer,
                 # except its last PRIMER_TAIL bytes, which go through the
                 # whole model (mixer, match model) like coded data.
-                start = max(0, P - PRIMER_TAIL)
-                build_tree_kernel(self, True, True)(0, start, *common, 0, 0xFFFFFFFF,
-                                                    bytearray())
+                start = max(0, primer_length - PRIMER_TAIL)
+                train_kernel = build_tree_kernel(self, True, True)
+                train_kernel(0, start, *shared_args, 0, 0xFFFFFFFF, bytearray())
             # Train on (the rest of) the primer: code it into a throwaway encoder.
-            if start < P:
-                enc_kernel(start, P, *common, 0, 0xFFFFFFFF, bytearray())
-        if enc is not None:
-            enc.x1, enc.x2 = enc_kernel(P, P + n, *common, enc.x1, enc.x2, enc.out)
+            if start < primer_length:
+                encode_kernel(start, primer_length, *shared_args, 0, 0xFFFFFFFF, bytearray())
+        end = primer_length + n
+        if encoder is not None:
+            encoder.low, encoder.high = encode_kernel(primer_length, end, *shared_args,
+                                                      encoder.low, encoder.high, encoder.out)
             return None
-        kernel = build_tree_kernel(self, False)
-        kernel(P, P + n, *common, dec.x1, dec.x2, dec.x, dec.buf, dec.pos)
-        return bytes(hist[P:])
+        decode_kernel = build_tree_kernel(self, False)
+        decode_kernel(primer_length, end, *shared_args, decoder.low, decoder.high,
+                      decoder.code, decoder.buf, decoder.pos)
+        return bytes(history[primer_length:])
 
 
 # ---- Functions ---- #
 
 def huffman_lengths(counts, max_len=MAX_CODE_LEN):
     """Code length per byte value (0 for absent bytes), at most max_len.
-    Ties are broken by byte value, so the result is deterministic."""
-    syms = [s for s in range(256) if counts[s]]
-    if len(syms) == 1:
-        lens = [0] * 256
-        lens[syms[0]] = 1
-        return lens
-    cnt = {s: counts[s] for s in syms}
+    Ties are broken by byte value, so the result is deterministic. If a code
+    would be too long, the counts are halved and the tree is built again."""
+    symbols = [symbol for symbol in range(256) if counts[symbol]]
+    lengths = [0] * 256
+    if len(symbols) == 1:
+        lengths[symbols[0]] = 1
+        return lengths
+    weight = {symbol: counts[symbol] for symbol in symbols}
     while True:
-        heap = [(cnt[s], s, (s,)) for s in syms]
+        # Heap entries: (count, tie breaker, symbols under this subtree).
+        heap = [(weight[symbol], symbol, (symbol,)) for symbol in symbols]
         heapq.heapify(heap)
-        depth = dict.fromkeys(syms, 0)
-        uid = 256
+        depth = dict.fromkeys(symbols, 0)
+        next_id = 256
         while len(heap) > 1:
-            c1, _, g1 = heapq.heappop(heap)
-            c2, _, g2 = heapq.heappop(heap)
-            for s in g1 + g2:
-                depth[s] += 1
-            heapq.heappush(heap, (c1 + c2, uid, g1 + g2))
-            uid += 1
+            count1, _, group1 = heapq.heappop(heap)
+            count2, _, group2 = heapq.heappop(heap)
+            for symbol in group1 + group2:
+                depth[symbol] += 1
+            heapq.heappush(heap, (count1 + count2, next_id, group1 + group2))
+            next_id += 1
         if max(depth.values()) <= max_len:
-            lens = [0] * 256
-            for s in syms:
-                lens[s] = depth[s]
-            return lens
-        cnt = {s: (c + 1) >> 1 for s, c in cnt.items()}
+            for symbol in symbols:
+                lengths[symbol] = depth[symbol]
+            return lengths
+        weight = {symbol: (count + 1) >> 1 for symbol, count in weight.items()}
 
 
-def build_tree(lens):
+def build_tree(code_lengths):
     """Canonical code from the lengths. Returns (child, codes): child[2*node
     + bit] is the next node, or ~byte at a leaf; codes[byte] the tuple of bits
     from the root (empty for absent bytes)."""
-    order = sorted((lens[s], s) for s in range(256) if lens[s])
+    order = sorted((code_lengths[symbol], symbol) for symbol in range(256)
+                   if code_lengths[symbol])
     codes = [()] * 256
     child = [0] * (2 * NODE_SETS)
     if len(order) == 1:
-        s = order[0][1]
-        codes[s] = (0,)
-        child[0] = child[1] = ~s
+        symbol = order[0][1]
+        codes[symbol] = (0,)
+        child[0] = child[1] = ~symbol
         return child, codes
     code = 0
-    prev = order[0][0]
-    nodes = 1
-    for idx, (ln, s) in enumerate(order):
-        if idx:
-            code = (code + 1) << (ln - prev)
-        prev = ln
-        bits = tuple((code >> (ln - 1 - b)) & 1 for b in range(ln))
-        codes[s] = bits
+    previous_length = order[0][0]
+    node_count = 1
+    for index, (length, symbol) in enumerate(order):
+        if index:
+            code = (code + 1) << (length - previous_length)
+        previous_length = length
+        bits = tuple((code >> (length - 1 - depth)) & 1 for depth in range(length))
+        codes[symbol] = bits
         node = 0
-        for d, b in enumerate(bits):
-            k = 2 * node + b
-            if d == ln - 1:
-                child[k] = ~s
+        for depth, bit in enumerate(bits):
+            edge = 2 * node + bit
+            if depth == length - 1:
+                child[edge] = ~symbol
             else:
-                if child[k] == 0:
-                    child[k] = nodes
-                    nodes += 1
-                node = child[k]
+                if child[edge] == 0:
+                    child[edge] = node_count
+                    node_count += 1
+                node = child[edge]
     return child, codes
 
 
-def _length_coder(coder, lens, encoding):
+def _length_coder(coder, code_lengths, encoding):
     """Codes the 256 code lengths (4 bits each, MSB first) with counters
     whose context is the previous length and the bits so far."""
-    probs = [2048] * (16 * 16)
-    prev = 0
-    for s in range(256):
+    probabilities = [2048] * (16 * 16)
+    previous = 0
+    for symbol in range(256):
         node = 1
-        for j in range(3, -1, -1):
-            k = prev * 16 + node
-            p = probs[k]
+        for shift in range(3, -1, -1):
+            index = previous * 16 + node
+            p = probabilities[index]
             if encoding:
-                bit = (lens[s] >> j) & 1
+                bit = (code_lengths[symbol] >> shift) & 1
                 coder.encode(bit, p)
             else:
                 bit = coder.decode(p)
-            probs[k] = p + (((4096 - p) if bit else -p) >> 3)
-            probs[k] = min(4095, max(1, probs[k]))
+            p += ((4096 - p) if bit else -p) >> 3
+            probabilities[index] = min(4095, max(1, p))
             node = 2 * node + bit
         value = node - 16
         if not encoding:
-            lens[s] = value
-        prev = value
+            code_lengths[symbol] = value
+        previous = value
 
 
-def write_lengths(enc, lens):
-    _length_coder(enc, lens, True)
+def write_lengths(encoder, code_lengths):
+    _length_coder(encoder, code_lengths, True)
 
 
-def read_lengths(dec):
-    lens = [0] * 256
-    _length_coder(dec, lens, False)
-    return lens
+def read_lengths(decoder):
+    code_lengths = [0] * 256
+    _length_coder(decoder, code_lengths, False)
+    return code_lengths
 
 
-def _node_code(nc, encoding, apm_rate, has_match, mix2, modes, skip):
-    """Statements that model and code one tree decision at `node`.
+def _counter_update(k, bit):
+    """Generated expression: counter k after an update with ``bit`` (16-bit
+    probability << 8 | update count)."""
+    probability = "(counter%d >> 8)" % k
+    delta = ("(65535 - %s)" % probability) if bit else ("-%s" % probability)
+    return "counter%d + (((%s * rate[count]) >> 16) << 8) + increments%d[count]" % (k, delta, k)
+
+
+def _history_target(name, bit):
+    return "(65535 - %s)" % name if bit else "-%s" % name
+
+
+def _node_code(context_count, encoding, apm_rate, has_match, previous_byte_mixer, modes,
+               skip_threshold):
+    """Generated statements that model and code one tree decision at `node`.
 
     modes[k]: DIRECT (adaptive counter in the slot), INDIRECT (bit history in
     the slot, mapped to a probability) or BOTH (history in the high 32 bits,
     counter in the low 32 bits; two mixer inputs)."""
-    L = ["ws = weights[node + msel]",
-         "cm = nmul[node]"]
-    inputs = []
-    for k in range(nc):
-        L += ["i%d = H%d ^ cm" % (k, k),
-              "v%d = t%d[i%d]" % (k, k, k)]
+    lines = ["weight_set = weights[node + match_state_offset]",
+             "node_hash = node_hashes[node]"]
+    inputs = []  # names of the stretched probabilities fed to the mixer
+    for k in range(context_count):
+        lines.append("slot%d = context_hash%d ^ node_hash" % (k, k))
         if modes[k] == INDIRECT:
-            L += ["y%d = m%d[v%d]" % (k, k, k),
-                  "u%d = stretch[y%d >> 4]" % (k, k)]
-            inputs.append("u%d" % k)
+            lines += ["bit_history%d = table%d[slot%d]" % (k, k, k),
+                      "history_p%d = history_map%d[bit_history%d]" % (k, k, k),
+                      "stretched_history%d = stretch[history_p%d >> 4]" % (k, k)]
+            inputs.append("stretched_history%d" % k)
         elif modes[k] == BOTH:
-            L += ["q%d = v%d >> 32" % (k, k),
-                  "v%d &= 4294967295" % k,
-                  "s%d = stretch[v%d >> 12]" % (k, k),
-                  "y%d = m%d[q%d]" % (k, k, k),
-                  "u%d = stretch[y%d >> 4]" % (k, k)]
-            inputs += ["s%d" % k, "u%d" % k]
+            lines += ["counter%d = table%d[slot%d]" % (k, k, k),
+                      "bit_history%d = counter%d >> 32" % (k, k),
+                      "counter%d &= 4294967295" % k,
+                      "stretched%d = stretch[counter%d >> 12]" % (k, k),
+                      "history_p%d = history_map%d[bit_history%d]" % (k, k, k),
+                      "stretched_history%d = stretch[history_p%d >> 4]" % (k, k)]
+            inputs += ["stretched%d" % k, "stretched_history%d" % k]
         else:
-            L.append("s%d = stretch[v%d >> 12]" % (k, k))
-            inputs.append("s%d" % k)
+            lines += ["counter%d = table%d[slot%d]" % (k, k, k),
+                      "stretched%d = stretch[counter%d >> 12]" % (k, k)]
+            inputs.append("stretched%d" % k)
     if has_match:
-        L += ["if eb >= 0:",
-              "    mp = mm[mb]",
-              "    sm = stretch[mp >> 4] if eb else -stretch[mp >> 4]",
-              "else:",
-              "    sm = 0"]
-        inputs.append("sm")
-    nw = len(inputs)  # weight index of the bias input
-    W = (lambda j: "(ws[%d] + wz[%d])" % (j, j)) if mix2 else (lambda j: "ws[%d]" % j)
-    terms = ["%s * %s" % (W(j), name) for j, name in enumerate(inputs)]
-    terms.append("(%s << 8)" % W(nw))
-    L += ["dot = (%s) >> 16" % " + ".join(terms),
-          "if dot > 2047:",
-          "    dot = 2047",
-          "elif dot < -2047:",
-          "    dot = -2047",
-          "pr = squash[dot + 2048]"]
+        lines += ["if expected_bit >= 0:",
+                  "    match_p = match_confidence[match_bucket]",
+                  "    if expected_bit:",
+                  "        stretched_match = stretch[match_p >> 4]",
+                  "    else:",
+                  "        stretched_match = -stretch[match_p >> 4]",
+                  "else:",
+                  "    stretched_match = 0"]
+        inputs.append("stretched_match")
+    bias_index = len(inputs)
+    if previous_byte_mixer:
+        def weight(j):
+            return "(weight_set[%d] + byte_weight_set[%d])" % (j, j)
+    else:
+        def weight(j):
+            return "weight_set[%d]" % j
+    terms = ["%s * %s" % (weight(j), name) for j, name in enumerate(inputs)]
+    terms.append("(%s << 8)" % weight(bias_index))
+    lines += ["dot = (%s) >> 16" % " + ".join(terms),
+              "if dot > 2047:",
+              "    dot = 2047",
+              "elif dot < -2047:",
+              "    dot = -2047",
+              "p_mix = squash[dot + 2048]"]
     if apm_rate:
-        L += ["sa = stretch[pr] + 2048",
-              "wa = sa & 127",
-              "ja = sa >> 7",
-              "ia = node * 33 + ja",
-              "ib = ab + ia",
-              "pa = (a0[ia] * (128 - wa) + a0[ia + 1] * wa) >> 11",
-              "pb = (a1[ib] * (128 - wa) + a1[ib + 1] * wa) >> 11",
-              "pf = (2 * pr + pa + pb * 5) >> 3",
-              "if pf < 1:",
-              "    pf = 1",
-              "elif pf > 4095:",
-              "    pf = 4095",
-              "ia += wa >> 6",
-              "ib += wa >> 6",
-              "xmid = x1 + ((x2 - x1) >> 12) * pf"]
+        # Two APMs (by node, and by previous byte and node), interpolating
+        # between the 2 nearest buckets; final p = (2 mix + node + 5 byte) / 8.
+        lines += ["apm_input = stretch[p_mix] + 2048",
+                  "apm_weight = apm_input & 127",
+                  "apm_node_index = node * 33 + (apm_input >> 7)",
+                  "apm_byte_index = apm_byte_base + apm_node_index",
+                  "p_apm_node = (apm_by_node[apm_node_index] * (128 - apm_weight)"
+                  " + apm_by_node[apm_node_index + 1] * apm_weight) >> 11",
+                  "p_apm_byte = (apm_by_byte[apm_byte_index] * (128 - apm_weight)"
+                  " + apm_by_byte[apm_byte_index + 1] * apm_weight) >> 11",
+                  "p_final = (2 * p_mix + p_apm_node + p_apm_byte * 5) >> 3",
+                  "if p_final < 1:",
+                  "    p_final = 1",
+                  "elif p_final > 4095:",
+                  "    p_final = 4095",
+                  # the bucket nearer to the input is the one that learns
+                  "apm_node_index += apm_weight >> 6",
+                  "apm_byte_index += apm_weight >> 6",
+                  "middle = low + ((high - low) >> 12) * p_final"]
     else:
-        L.append("xmid = x1 + ((x2 - x1) >> 12) * pr")
+        lines.append("middle = low + ((high - low) >> 12) * p_mix")
     if encoding:
-        L += ["bit = cb[d]", "d += 1", "if bit:"]
+        lines += ["bit = path[depth]", "depth += 1", "if bit:"]
     else:
-        L.append("if x <= xmid:")
+        lines.append("if code <= middle:")
 
     def learn(bit):
-        out = ["x2 = xmid" if bit else "x1 = xmid + 1",
-               "err = %s * lr" % ("(4096 - pr)" if bit else "-pr")]
+        out = ["high = middle" if bit else "low = middle + 1",
+               "error = %s * learning_rate" % ("(4096 - p_mix)" if bit else "-p_mix")]
         if not encoding:
             out.append("bit = %d" % bit)
         if apm_rate:
             target = (1 << 16) + (1 << apm_rate) - 2 if bit else 0
-            out.append("a0[ia] += (%d - a0[ia]) >> %d" % (target, apm_rate))
-            out.append("a1[ib] += (%d - a1[ib]) >> %d" % (target, apm_rate))
-        sets = ("ws", "wz") if mix2 else ("ws",)
-        mix = []
+            out += ["apm_by_node[apm_node_index] += (%d - apm_by_node[apm_node_index]) >> %d"
+                    % (target, apm_rate),
+                    "apm_by_byte[apm_byte_index] += (%d - apm_by_byte[apm_byte_index]) >> %d"
+                    % (target, apm_rate)]
+        weight_sets = ("weight_set", "byte_weight_set") if previous_byte_mixer else ("weight_set",)
+        mixer_update = []
         for j, name in enumerate(inputs):
-            mix.append("g = (%s * err) >> 14" % name)
-            mix += ["%s[%d] += g" % (w, j) for w in sets]
-        mix.append("g = err >> 6")
-        mix += ["%s[%d] += g" % (w, nw) for w in sets]
-        if skip:
+            mixer_update.append("step = (%s * error) >> 14" % name)
+            mixer_update += ["%s[%d] += step" % (weights, j) for weights in weight_sets]
+        mixer_update.append("step = error >> 6")
+        mixer_update += ["%s[%d] += step" % (weights, bias_index) for weights in weight_sets]
+        if skip_threshold:
             # Well-predicted bits barely move the weights: skip the update.
-            out.append("if %s > %d:" % ("4096 - pr" if bit else "pr", skip))
-            mix = ["    " + m for m in mix]
-        out += mix
-        for k in range(nc):
-            hist_slot = "v%d" % k if modes[k] == INDIRECT else "q%d" % k
+            out.append("if %s > %d:" % ("4096 - p_mix" if bit else "p_mix", skip_threshold))
+            mixer_update = ["    " + line for line in mixer_update]
+        out += mixer_update
+        for k in range(context_count):
             if modes[k] != DIRECT:
-                tgt = "(65535 - y%d)" % k if bit else "-y%d" % k
-                out.append("m%d[%s] = y%d + (%s >> %d)" % (k, hist_slot, k, tgt, HISTORY_RATE))
+                out.append("history_map%d[bit_history%d] = history_p%d + (%s >> %d)"
+                           % (k, k, k, _history_target("history_p%d" % k, bit), HISTORY_RATE))
             if modes[k] == INDIRECT:
-                out.append("t%d[i%d] = hnext[v%d + v%d + %d]" % (k, k, k, k, bit))
+                out.append("table%d[slot%d] = history_next[bit_history%d + bit_history%d + %d]"
+                           % (k, k, k, k, bit))
                 continue
-            p = "(v%d >> 8)" % k
-            delta = ("(65535 - %s)" % p) if bit else ("-%s" % p)
-            out.append("c = v%d & 255" % k)
-            new_v = "v%d + (((%s * rate[c]) >> 16) << 8) + n%d[c]" % (k, delta, k)
+            out.append("count = counter%d & 255" % k)
+            new_value = _counter_update(k, bit)
             if modes[k] == BOTH:
-                new_v = "(hnext[q%d + q%d + %d] << 32) | (%s)" % (k, k, bit, new_v)
-            out.append("t%d[i%d] = %s" % (k, k, new_v))
-        return ["    " + s for s in out]
+                new_value = ("(history_next[bit_history%d + bit_history%d + %d] << 32) | (%s)"
+                             % (k, k, bit, new_value))
+            out.append("table%d[slot%d] = %s" % (k, k, new_value))
+        return ["    " + line for line in out]
 
-    L += learn(1) + ["else:"] + learn(0)
-    L += ["while (x1 ^ x2) < 16777216:",
-          "    x1 = (x1 << 8) & 4294967295",
-          "    x2 = ((x2 << 8) & 4294967295) | 255"]
-    if encoding:
-        L.insert(len(L) - 2, "    out_append(x2 >> 24)")
-    else:
-        L.append("    x = ((x << 8) & 4294967295) | next_byte()")
+    lines += learn(1) + ["else:"] + learn(0)
+    lines += range_coder_shift_lines(encoding)
     if has_match:
         # Learn how reliable the expected bit is; leave the expected path
         # once the coded bit disagrees with it.
-        L += ["if eb >= 0:",
-              "    if bit == eb:",
-              "        mm[mb] = mp + ((65535 - mp) >> 6)",
-              "        ed += 1",
-              "        eb = ecode[ed] if ed < elen else -1",
-              "    else:",
-              "        mm[mb] = mp - (mp >> 6)",
-              "        eb = -1",
-              "        msel = 0"]
-    L += ["nxt = child[2 * node + bit]",
-          "if nxt < 0:",
-          "    break",
-          "node = nxt"]
-    return L
+        lines += ["if expected_bit >= 0:",
+                  "    if bit == expected_bit:",
+                  "        match_confidence[match_bucket] = match_p + ((65535 - match_p) >> 6)",
+                  "        expected_depth += 1",
+                  "        if expected_depth < expected_length:",
+                  "            expected_bit = expected_path[expected_depth]",
+                  "        else:",
+                  "            expected_bit = -1",
+                  "    else:",
+                  "        match_confidence[match_bucket] = match_p - (match_p >> 6)",
+                  "        expected_bit = -1",
+                  "        match_state_offset = 0"]
+    lines += _next_node_lines()
+    return lines
 
 
-def _train_node_code(nc, modes):
-    """Statements that only train the context tables on one tree decision
-    (no prediction, mixing or coding): used for the fast primer pass."""
-    L = ["cm = nmul[node]", "bit = cb[d]", "d += 1"]
-    for k in range(nc):
-        L += ["i%d = H%d ^ cm" % (k, k),
-              "v%d = t%d[i%d]" % (k, k, k)]
+def _next_node_lines():
+    """Generated statements that follow the coded bit down the tree, leaving
+    the node loop at a leaf (child < 0 holds ~byte)."""
+    return ["next_node = child[2 * node + bit]",
+            "if next_node < 0:",
+            "    break",
+            "node = next_node"]
+
+
+def _train_node_code(context_count, modes):
+    """Generated statements that only train the context tables on one tree
+    decision (no prediction, mixing or coding): used for the fast primer
+    pass."""
+    lines = ["node_hash = node_hashes[node]", "bit = path[depth]", "depth += 1"]
+    for k in range(context_count):
+        slot_value = "bit_history%d" % k if modes[k] == INDIRECT else "counter%d" % k
+        lines += ["slot%d = context_hash%d ^ node_hash" % (k, k),
+                  "%s = table%d[slot%d]" % (slot_value, k, k)]
     for bit in (1, 0):
         out = []
-        for k in range(nc):
+        for k in range(context_count):
             if modes[k] == INDIRECT:
-                y = "m%d[v%d]" % (k, k)
-                tgt = "(65535 - %s)" % y if bit else "-%s" % y
-                out.append("%s += %s >> %d" % (y, tgt, HISTORY_RATE))
-                out.append("t%d[i%d] = hnext[v%d + v%d + %d]" % (k, k, k, k, bit))
+                history_p = "history_map%d[bit_history%d]" % (k, k)
+                out += ["%s += %s >> %d" % (history_p, _history_target(history_p, bit),
+                                            HISTORY_RATE),
+                        "table%d[slot%d] = history_next[bit_history%d + bit_history%d + %d]"
+                        % (k, k, k, k, bit)]
                 continue
             if modes[k] == BOTH:
-                out += ["q%d = v%d >> 32" % (k, k),
-                        "y%d = m%d[q%d]" % (k, k, k),
-                        "m%d[q%d] = y%d + (%s >> %d)" % (k, k, k, "(65535 - y%d)" % k if bit else "-y%d" % k, HISTORY_RATE),
-                        "v%d &= 4294967295" % k]
-            p = "(v%d >> 8)" % k
-            delta = ("(65535 - %s)" % p) if bit else ("-%s" % p)
-            out.append("c = v%d & 255" % k)
-            new_v = "v%d + (((%s * rate[c]) >> 16) << 8) + n%d[c]" % (k, delta, k)
+                out += ["bit_history%d = counter%d >> 32" % (k, k),
+                        "history_p%d = history_map%d[bit_history%d]" % (k, k, k),
+                        "history_map%d[bit_history%d] = history_p%d + (%s >> %d)"
+                        % (k, k, k, _history_target("history_p%d" % k, bit), HISTORY_RATE),
+                        "counter%d &= 4294967295" % k]
+            out.append("count = counter%d & 255" % k)
+            new_value = _counter_update(k, bit)
             if modes[k] == BOTH:
-                new_v = "(hnext[q%d + q%d + %d] << 32) | (%s)" % (k, k, bit, new_v)
-            out.append("t%d[i%d] = %s" % (k, k, new_v))
-        L += (["if bit:"] if bit else ["else:"]) + ["    " + o for o in out]
-    L += ["nxt = child[2 * node + bit]",
-          "if nxt < 0:",
-          "    break",
-          "node = nxt"]
-    return L
+                new_value = ("(history_next[bit_history%d + bit_history%d + %d] << 32) | (%s)"
+                             % (k, k, bit, new_value))
+            out.append("table%d[slot%d] = %s" % (k, k, new_value))
+        lines += ["if bit:" if bit else "else:"] + ["    " + line for line in out]
+    lines += _next_node_lines()
+    return lines
 
 
-def tree_kernel_source(cfg, encoding, train=False):
-    contexts, apm_rate, match_min, mix2 = cfg.contexts, cfg.apm_rate, cfg.match_min, cfg.mix2
-    nc = len(contexts)
-    has_word = any(k == WORD for c in contexts for k, _ in c)
-    atom_match = [a for c in contexts for k, a in c if k == MATCH]
-    minlen = max(atom_match + [match_min]) if (atom_match or match_min) else 0
-    has_match = bool(match_min)
-    head = ("def kernel(start, end, hist, tables, weights, stretch, squash, nmul, "
-            "rate, inc, lr, mask, a0, a1, child, codes, mm, wsets2, hmaps, hnext, state, %s):"
-            % ("x1, x2, out" if encoding else "x1, x2, x, buf, pos"))
-    L = ["t%d = tables[%d]" % (k, k) for k in range(nc)]
-    modes = cfg.modes()
-    L += ["m%d = hmaps[%d]" % (k, k) for k in range(nc) if modes[k] != DIRECT]
-    L += ["n%d = inc[%d]" % (k, k) for k in range(nc) if modes[k] != INDIRECT]
+def _match_start_lines():
+    """Generated statements, run before each byte, that set up the direct
+    match model: the expected byte's path in the tree and the mixer weight
+    set for the match length."""
+    return ["if match_length:",
+            "    expected_path = codes[history[match_pointer]]",
+            "    expected_length = len(expected_path)",
+            "    expected_depth = 0",
+            "    expected_bit = expected_path[0]",
+            "    if match_length < 32:",
+            "        match_bucket = match_length",
+            "    else:",
+            "        match_bucket = 32 + min(31, (match_length - 32) >> 3)",
+            "    if match_length < 16:",
+            "        match_state_offset = %d" % NODE_SETS,
+            "    elif match_length < 32:",
+            "        match_state_offset = %d" % (2 * NODE_SETS),
+            "    else:",
+            "        match_state_offset = %d" % (3 * NODE_SETS),
+            "else:",
+            "    expected_bit = -1",
+            "    match_state_offset = 0"]
+
+
+def _match_update_lines(min_length, has_match_atom):
+    """Generated statements, run after each byte, that follow the current
+    match or look for a new one.
+
+    match_table maps the last min_length bytes (exact, as an int) to the
+    position after their latest occurrence; a new match is measured
+    backwards (up to 32 bytes) and then followed while it keeps predicting."""
+    key_mask = (1 << (8 * min_length)) - 1
+    lines = ["if match_length:",
+             "    if history[match_pointer] == byte:",
+             "        match_length += 1",
+             "        match_pointer += 1",
+             "    else:",
+             "        match_length = 0",
+             "match_key = last_bytes & %d" % key_mask,
+             "if not match_length:",
+             "    match_pointer = match_table.get(match_key, 0)",
+             "    if match_pointer:",
+             "        match_length = %d" % min_length,
+             "        while (match_length < 32 and match_pointer > match_length and",
+             "               history[match_pointer - match_length - 1]"
+             " == history[position - match_length]):",
+             "            match_length += 1",
+             "match_table[match_key] = position + 1"]
+    if has_match_atom:
+        lines += ["if match_length:",
+                  "    length_bucket = match_length if match_length < 16"
+                  " else 16 + min(15, match_length >> 4)",
+                  "    match_value = history[match_pointer] | (length_bucket << 8)",
+                  "else:",
+                  "    match_value = 65536"]
+    return lines
+
+
+def tree_kernel_source(codec, encoding, train=False):
+    """Python source of the coding loop for ``codec``'s settings: encoder or
+    decoder, or (train=True) the fast primer pass that only trains the
+    context tables."""
+    contexts = codec.contexts
+    modes = codec.modes()
+    context_count = len(contexts)
+    has_word = any(kind == WORD for context in contexts for kind, _ in context)
+    match_atom_lengths = [arg for context in contexts for kind, arg in context if kind == MATCH]
+    has_match_atom = bool(match_atom_lengths)
+    has_match = bool(codec.match_min_length)
+    min_length = 0
+    if has_match_atom or has_match:
+        min_length = max(match_atom_lengths + [codec.match_min_length])
+    head = ("def kernel(start, end, history, tables, weights, stretch, squash, node_hashes, "
+            "rate, count_increments, learning_rate, slot_mask, apm_by_node, apm_by_byte, "
+            "child, codes, match_confidence, byte_weight_sets, history_maps, history_next, "
+            "state, %s):" % ("low, high, out" if encoding else "low, high, code, buf, pos"))
+    lines = ["table%d = tables[%d]" % (k, k) for k in range(context_count)]
+    lines += ["history_map%d = history_maps[%d]" % (k, k)
+              for k in range(context_count) if modes[k] != DIRECT]
+    lines += ["increments%d = count_increments[%d]" % (k, k)
+              for k in range(context_count) if modes[k] != INDIRECT]
     if encoding:
-        L.append("out_append = out.append")
+        lines.append("out_append = out.append")
     else:
-        L += ["next_byte = chain(buf[pos:], repeat(255)).__next__"]
-    L += ["word, mptr, mlen, mtab, c8 = state",
-          "for i in range(start, end):"]
+        lines.append("next_byte = chain(buf[pos:], repeat(255)).__next__")
+    lines.append("word_hash, match_pointer, match_length, match_table, last_bytes = state")
+    if has_match_atom:
+        lines.append("match_value = 65536")
+    lines.append("for position in range(start, end):")
+
     body = []
-    shift = 64 - cfg.table_bits
-    for ci, ctx in enumerate(contexts):
-        h = (ci + 1) * 0x2545F4914F6CDD1D
-        if len(ctx) == 1 and ctx[0][0] == ORDER and 1 <= ctx[0][1] <= 8:
-            # Previous k bytes straight from the rolling register c8, hashed
-            # with one multiply (top bits of the 64-bit product).
-            m = (1 << (8 * ctx[0][1])) - 1
-            body.append("H%d = (((c8 & %d) ^ %d) * %d & %d) >> %d"
-                        % (ci, m, h & MASK64, HASH_MUL, MASK64, shift))
-            continue
-        body.append("h = %d" % h)
-        for kind, arg in ctx:
-            body += _atom_code(kind, arg)
-            body.append("h = ((h ^ v) * %d + %d) & %d" % (HASH_MUL, kind, MASK64))
-        body.append("H%d = ((h >> 20) ^ (h >> 41)) & mask" % ci)
-    if apm_rate:
-        body.append("ab = (c8 & 255) * %d" % (NODE_SETS * 33))
+    shift = 64 - codec.table_bits
+    for context_index, context in enumerate(contexts):
+        if len(context) == 1 and context[0][0] == ORDER and 1 <= context[0][1] <= 8:
+            # Previous k bytes straight from the rolling register last_bytes,
+            # hashed with one multiply (top bits of the 64-bit product).
+            seed = ((context_index + 1) * 0x2545F4914F6CDD1D) & MASK64
+            body.append("context_hash%d = (((last_bytes & %d) ^ %d) * %d & %d) >> %d"
+                        % (context_index, (1 << (8 * context[0][1])) - 1, seed, HASH_MUL,
+                           MASK64, shift))
+        else:
+            body += context_hash_lines(context_index, context)
+    if codec.apm_rate:
+        body.append("apm_byte_base = (last_bytes & 255) * %d" % (NODE_SETS * 33))
     if encoding:
-        body += ["cb = codes[hist[i]]", "d = 0"]
+        body += ["path = codes[history[position]]", "depth = 0"]
+    body += ["node = 0", "while True:"]
     if train:
-        body += ["node = 0", "while True:"]
-        body += ["    " + s_ for s_ in _train_node_code(nc, cfg.modes())]
-    if mix2 and not train:
-        body.append("wz = wsets2[c8 & 255]")
-    if has_match and not train:
-        body += ["if mlen:",
-                 "    ecode = codes[hist[mptr]]",
-                 "    elen = len(ecode)",
-                 "    ed = 0",
-                 "    eb = ecode[0]",
-                 "    mb = mlen if mlen < 32 else 32 + min(31, (mlen - 32) >> 3)",
-                 "    msel = %d * (1 if mlen < 16 else (2 if mlen < 32 else 3))" % NODE_SETS,
-                 "else:",
-                 "    eb = -1",
-                 "    msel = 0"]
-    elif not train:
-        body.append("msel = 0")
-    if not train:
-        body += ["node = 0", "while True:"]
-        body += ["    " + s for s in _node_code(nc, encoding, apm_rate, has_match, mix2,
-                                                cfg.modes(), cfg.skip)]
-    body.append("byte = ~nxt")
+        body += ["    " + line for line in _train_node_code(context_count, modes)]
+    else:
+        if codec.previous_byte_mixer:
+            body.insert(-2, "byte_weight_set = byte_weight_sets[last_bytes & 255]")
+        if has_match:
+            body[-2:-2] = _match_start_lines()
+        else:
+            body.insert(-2, "match_state_offset = 0")
+        body += ["    " + line for line in _node_code(context_count, encoding, codec.apm_rate,
+                                                        has_match, codec.previous_byte_mixer,
+                                                        modes, codec.skip_threshold)]
+    body.append("byte = ~next_node")
     if not encoding:
-        body.append("hist[i] = byte")
-    body.append("c8 = ((c8 << 8) | byte) & %d" % MASK64)
-    if minlen and train:
-        # Training only records where each minlen-byte string last occurred
-        # (so the data can match into the primer); no match is followed.
-        body += ["mtab[c8 & %d] = i + 1" % ((1 << (8 * minlen)) - 1)]
-    elif minlen:
-        # mtab maps the last minlen bytes (exact, as an int) to the position
-        # after their latest occurrence; a new match is measured backwards
-        # (up to 32 bytes) and then followed while it keeps predicting.
-        body += ["if mlen:",
-                 "    if hist[mptr] == byte:",
-                 "        mlen += 1",
-                 "        mptr += 1",
-                 "    else:",
-                 "        mlen = 0",
-                 "mh = c8 & %d" % ((1 << (8 * minlen)) - 1),
-                 "if not mlen:",
-                 "    mptr = mtab.get(mh, 0)",
-                 "    if mptr:",
-                 "        mlen = %d" % minlen,
-                 "        while mlen < 32 and mptr > mlen and "
-                 "hist[mptr - mlen - 1] == hist[i - mlen]:",
-                 "            mlen += 1",
-                 "mtab[mh] = i + 1"]
-        if atom_match:
-            body.append("mv = (hist[mptr] | ((mlen if mlen < 16 else 16 + min(15, mlen >> 4)) << 8)) "
-                        "if mlen else 65536")
+        body.append("history[position] = byte")
+    body.append("last_bytes = ((last_bytes << 8) | byte) & %d" % MASK64)
+    if min_length and train:
+        # Training only records where each min_length-byte string last
+        # occurred (so the data can match into the primer); no match is
+        # followed.
+        body.append("match_table[last_bytes & %d] = position + 1" % ((1 << (8 * min_length)) - 1))
+    elif min_length:
+        body += _match_update_lines(min_length, has_match_atom)
     if has_word:
-        body += ["if 65 <= byte <= 90:",
-                 "    byte += 32",
-                 "if 97 <= byte <= 122:",
-                 "    word = (word * 263 + byte) & 4294967295",
-                 "else:",
-                 "    word = 0"]
-    L += ["    " + s for s in body]
-    L.append("state[:] = [word, mptr, mlen, mtab, c8]")
-    if atom_match:
-        L.insert(L.index("for i in range(start, end):"), "mv = 65536")
-    L.append("return (x1, x2)" if encoding else "return None")
-    src = "\n".join([head] + ["    " + s for s in L]) + "\n"
-    return src
+        body += word_update_lines()
+    lines += ["    " + line for line in body]
+    lines.append("state[:] = [word_hash, match_pointer, match_length, match_table, last_bytes]")
+    lines.append("return (low, high)" if encoding else "return None")
+    return "\n".join([head] + ["    " + line for line in lines]) + "\n"
 
 
-def build_tree_kernel(cfg, encoding, train=False):
-    namespace = {"chain": chain, "repeat": repeat}
-    exec(compile(tree_kernel_source(cfg, encoding, train),
-                 "<tree-kernel>", "exec"), namespace)
-    return namespace["kernel"]
+def build_tree_kernel(codec, encoding, train=False):
+    """Compiles tree_kernel_source at run time and returns the kernel."""
+    return compile_kernel(tree_kernel_source(codec, encoding, train), "<tree-kernel>")

@@ -148,13 +148,13 @@ def reference_run(codec, hist, n, enc, dec):
                 target = ((1 << 16) + (1 << rate_apm) - 2) if bit else 0
                 near = lo + (wa >> 6)
                 row[near] += (target - row[near]) >> rate_apm
-            err = ((bit << 12) - pr) * codec.lr
+            err = ((bit << 12) - pr) * codec.learning_rate
             for k in range(nc):
                 ws[k] += (sts[k] * err) >> 14
                 v = tables[k][idxs[k]]
                 cnt, p = v & 63, v >> 6
                 p += (((65535 if bit else 0) - p) * RATE[cnt]) >> 16
-                tables[k][idxs[k]] = (p << 6) | min(cnt + 1, codec.limit)
+                tables[k][idxs[k]] = (p << 6) | min(cnt + 1, codec.counter_limit)
             c0 = (c0 << 1) | bit
         byte = c0 & 0xFF
         hist[i] = byte

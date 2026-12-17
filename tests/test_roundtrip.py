@@ -138,7 +138,8 @@ class Components(unittest.TestCase):
         ctxs = [[], [(ORDER, 2)], [(ORDER, 9)], [(BYTE, 3)], [(POS, 4), (BYTE, 1)],
                 [(WORD, 0)], [(GRAD, 50)], [(AVG, 50)], [(MATCH, 4)], [(QBYTE, 8 + 3)],
                 [(MEAN, 2 + (8 << 8))]]
-        plan = Plan(ContextMixCodec(ctxs, table_bits=16, limit=10, lr=3, apm=6 + 16),
+        plan = Plan(ContextMixCodec(ctxs, table_bits=16, counter_limit=10, learning_rate=3,
+                                    apm=6 + 16),
                     [DeltaTransform(2, 5), LaneSplitTransform(2, 1)])
         packed = pack(plan, len(data), plan.apply(data))
         plan2, n, payload, _ = unpack(packed)
