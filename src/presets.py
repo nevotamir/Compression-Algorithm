@@ -12,21 +12,24 @@ Description:
     the format: append new presets at the end, never reorder or edit them.
 
     Plans in use (analysis.candidate_plans):
-      text   tree_text_plan: Huffman-tree codec with orders 1-4, the current
-             word, a direct match model and, for English, the wiki primer.
-      words  tree_words_plan / tree_tick_plan: 16-bit records with the
+      text   English: tree_text_plan2, the Huffman-tree codec with one tree
+             per previous byte, orders 1-4, the current word, the word pair,
+             a direct match model and the wiki primer. Other text:
+             tree_text_plan (one tree, no word pair, no primer).
+      words  tree_words_plan / tree_tick_plan2: 16-bit records with the
              position in the record, the previous record and the local
-             level; tree_tick_plan adds the clock-grid drift (TICK atom).
-      image  image_plan3: the coarse (left, above) pair, the previous two
-             pixels, the gradient predictor W+N-NW (64 levels) and the
-             linear extrapolations 2W-WW and 2N-NN (32 levels each), plus an
-             order-1 APM; found by a greedy search on Samp4.
+             level; tree_tick_plan2 adds the clock-grid drift (TICK atom),
+             with and without the previous byte.
+      image  image_plan4: the coarse (left, above) pair, the previous two
+             pixels, the gradient predictor W+N-NW (64 levels), the linear
+             extrapolations 2W-WW and 2N-NN (32 levels each) and the one
+             along the diagonal, 2NW-NWNW, plus an order-1 APM; found by a
+             greedy search on Samp4.
       jpeg   jpeg_plan4: DCT coefficient model version 3, TIFF byte-count
              table coded as numbers.
-    text_plan, words_plan, image_plan, image_plan2 and jpeg_plan to
-    jpeg_plan3 are no
-    longer chosen by the analyzer; they stay only because their presets are
-    part of the format.
+    text_plan, words_plan, tree_tick_plan, image_plan to image_plan3 and
+    jpeg_plan to jpeg_plan3 are no longer chosen by the analyzer; they stay
+    only because their presets are part of the format.
 """
 
 # ---- Imports ---- #
@@ -36,7 +39,7 @@ from cm_codec import (BYTE, EXTRAP, GRAD, GRADQ, MATCH, MEAN, ORDER, POS, QBYTE,
 from factory import Plan, plan_bytes
 from jpeg_codec import JpegCodec, JpegCodec2, JpegCodec3, JpegCodec3Counts
 from tiff_transform import TiffOffsetsTransform
-from tree_cm import INDIRECT, PRIMER_FAST, TreeContextMixCodec
+from tree_cm import INDIRECT, PRIMER_FAST, TreeContextMixCodec, TreeContextMixCodec2
 
 
 # ---- Constants ---- #
@@ -71,6 +74,21 @@ def tree_text_plan(primer=2):
                 name="text-tree")
 
 
+def tree_text_plan2(primer=3 | PRIMER_FAST):
+    # English text: tree_text_plan with one Huffman tree per previous byte
+    # (TreeContextMixCodec2; about 20% fewer decisions per byte) and the time
+    # that saves spent on a sixth context, the current word together with
+    # the word before it. 1.1% smaller than tree_text_plan on Samp1 in about
+    # the same time.
+    modes = (INDIRECT << 6) | (INDIRECT << 8)
+    return Plan(TreeContextMixCodec2([[(ORDER, 1)], [(ORDER, 2)], [(ORDER, 3)],
+                                      [(ORDER, 4)], [(WORD, 0)], [(WORD, 1)]],
+                                     learning_rate=5, apm_rate=0, match_min_length=5,
+                                     primer=primer, previous_byte_mixer=1, context_modes=modes,
+                                     skip_threshold=60, pair_weight=256, pair_minimum=8),
+                name="text-trees")
+
+
 def tree_words_plan(width):
     # 16-bit records through the Huffman-tree codec: same contexts as
     # words_plan, plus a mixer weight set chosen by the previous byte and
@@ -92,6 +110,19 @@ def tree_tick_plan(period):
                                      [(POS, 2), (TICK, period | (32 << 6) | (1 << 12)),
                                       (BYTE, 1)]],
                                     counter_limits=15, learning_rate=6, apm_rate=7,
+                                    previous_byte_mixer=1),
+                name="words-tick")
+
+
+def tree_tick_plan2(period):
+    # tree_tick_plan with a fifth context, the drift alone (without the
+    # previous byte), and counters that keep averaging for longer (limit 60):
+    # the statistics of such data barely change along the file.
+    tick = (TICK, period | (32 << 6) | (1 << 12))
+    return Plan(TreeContextMixCodec([[(POS, 2), (BYTE, 1)], [(POS, 2), (ORDER, 2)],
+                                     [(POS, 2), (MEAN, 2 + (32 << 8))],
+                                     [(POS, 2), tick, (BYTE, 1)], [(POS, 2), tick]],
+                                    counter_limits=60, learning_rate=6, apm_rate=7,
                                     previous_byte_mixer=1),
                 name="words-tick")
 
@@ -133,6 +164,17 @@ def image_plan3(width):
                 name="image")
 
 
+def image_plan4(width):
+    # image_plan3 plus a fifth context: the coarse linear extrapolation along
+    # the diagonal, 2 * NW - NWNW (32 levels).
+    plan = image_plan3(width)
+    codec = plan.codec
+    contexts = list(codec.contexts) + [[(EXTRAP, (width + 1) * 8 + 3)]]
+    return Plan(ContextMixCodec(contexts, counter_limit=codec.counter_limit, apm=codec.apm,
+                                counter_rate=codec.counter_rate),
+                name="image")
+
+
 def jpeg_plan(start, tiff):
     # Retired (kept for preset 3; jpeg_plan2 builds on it).
     # JPEG recompression: scans are modelled as DCT coefficients, the
@@ -166,5 +208,6 @@ PRESET_PLANS = [text_plan(), words_plan(2), image_plan(512), jpeg_plan(0, True),
                 tree_text_plan(2), tree_text_plan(0), tree_words_plan(2),
                 tree_text_plan(3 | PRIMER_FAST), image_plan2(512), tree_tick_plan(48),
                 jpeg_plan2(0, True), jpeg_plan3(0, True),
-                jpeg_plan4(0, True), image_plan3(512)]
+                jpeg_plan4(0, True), image_plan3(512), tree_text_plan2(),
+                tree_tick_plan2(48), image_plan4(512)]
 PRESET_BLOBS = [plan_bytes(plan) for plan in PRESET_PLANS]

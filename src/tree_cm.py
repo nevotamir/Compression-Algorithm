@@ -39,6 +39,13 @@ Description:
     The coding loop is generated per context list as Python source (contexts
     unrolled, hashing and range coder inlined) and compiled with exec at run
     time, like cm_codec.build_kernel. Integer arithmetic only.
+
+    TreeContextMixCodec2 (codec 7) is the same model with one tree per
+    previous byte instead of one tree for the whole input: the bytes that
+    often follow the previous byte in the primer sit near the root, so a
+    byte of English text needs about 4.4 decisions instead of 5.3. The
+    trees come from the primer and the transmitted code lengths, which the
+    decoder has too (see context_trees).
 """
 
 # ---- Imports ---- #
@@ -47,7 +54,8 @@ import heapq
 from array import array
 
 from bitio import read_varint, write_varint
-from cm_codec import (MASK64, HASH_MUL, MATCH, ORDER, WORD, apm_rows, compile_kernel,
+from cm_codec import (MASK64, HASH_MUL, MATCH, ORDER, WORD, WORD_PAIR_MUL, apm_rows,
+                      compile_kernel,
                       context_hash_lines, describe_contexts, logistic_tables, read_context,
                       range_coder_shift_lines, word_update_lines, write_context)
 from codec_base import Codec
@@ -69,6 +77,13 @@ PRIMER_TAIL = 4096
 COUNTER_RATE = [int(65536 / (n + 1.5)) for n in range(256)]
 DIRECT, INDIRECT, BOTH = range(3)  # context modes (2 bits each in `context_modes`)
 NODE_SETS = 256          # weight sets per match state (>= number of tree nodes)
+# With one tree per previous byte (TreeContextMixCodec2), node k is a
+# different decision in every tree, so a node's weight set is chosen by what
+# the node decides instead: the most likely byte below it (follow the heavier
+# side down to a leaf) and how many steps down that leaf is (capped at
+# TOP_DISTANCES), TOP_DISTANCES * 256 sets per match state.
+TOP_DISTANCES = 8
+TREE_WEIGHT_SETS = 256 * TOP_DISTANCES
 MATCH_STATES = 4         # no match / short / medium / long match
 MATCH_BUCKETS = 64       # adaptive confidence per match length bucket
 
@@ -101,7 +116,7 @@ class TreeContextMixCodec(Codec):
 
     def __init__(self, contexts, table_bits=22, counter_limits=30, learning_rate=6,
                  apm_rate=7, match_min_length=0, primer=0, previous_byte_mixer=0,
-                 context_modes=0, skip_threshold=0):
+                 context_modes=0, skip_threshold=0, pair_weight=0, pair_minimum=0):
         self.contexts = [tuple(tuple(atom) for atom in context) for context in contexts]
         self.table_bits = table_bits
         if isinstance(counter_limits, int):
@@ -116,6 +131,10 @@ class TreeContextMixCodec(Codec):
         self.context_modes = context_modes          # 2 bits per context: DIRECT / INDIRECT / BOTH
         # no mixer update when the error is below skip_threshold / 4096
         self.skip_threshold = skip_threshold
+        # 0: one tree for the whole input; else one tree per previous byte
+        # (see context_trees), only written by TreeContextMixCodec2
+        self.pair_weight = pair_weight
+        self.pair_minimum = pair_minimum
 
     def modes(self):
         """DIRECT, INDIRECT or BOTH for each context."""
@@ -178,16 +197,27 @@ class TreeContextMixCodec(Codec):
     def _run(self, data, n, code_lengths, encoder, decoder):
         """Code ``data`` into ``encoder``, or decode n bytes from ``decoder``
         and return them."""
-        child, codes = build_tree(code_lengths)
         primer = b""
         if self.primer:
             # Bytes the input does not have are not in the tree: drop them.
             primer = bytes(byte for byte in PRIMERS[self.primer & PRIMER_INDEX]
                            if code_lengths[byte])
+        slot_mask = (1 << self.table_bits) - 1
+        if self.pair_weight:
+            # One tree per previous byte: `child` is then the list of the 256
+            # (child, codes, node_hashes, weight_sets) and the kernel picks
+            # one per byte.
+            child = context_trees(code_lengths, primer, self.pair_weight, self.pair_minimum,
+                                  slot_mask)
+            codes = node_hashes = None
+            sets_per_state = TREE_WEIGHT_SETS
+        else:
+            child, codes = build_tree(code_lengths)
+            node_hashes = [((node + 1) * 0x9E3779B1) & slot_mask for node in range(NODE_SETS)]
+            sets_per_state = NODE_SETS
         primer_length = len(primer)
         history = bytearray(primer) + data
         modes = self.modes()
-        slot_mask = (1 << self.table_bits) - 1
         stretch, squash = logistic_tables()
         initial_slot = {DIRECT: 32768 << 8, INDIRECT: 1, BOTH: (1 << 32) | (32768 << 8)}
         tables = [array('q' if mode == BOTH else 'i', [initial_slot[mode]]) * (slot_mask + 1)
@@ -200,19 +230,18 @@ class TreeContextMixCodec(Codec):
         if self.match_min_length:
             initial_weights.append((1 << 16) // 2)
         initial_weights.append(0)
-        weights = [initial_weights[:] for _ in range(NODE_SETS * MATCH_STATES)]
+        weights = [initial_weights[:] for _ in range(sets_per_state * MATCH_STATES)]
         byte_weight_sets = [[0] * len(initial_weights) for _ in range(256)]
         apm_by_node = apm_by_byte = None
         if self.apm_rate:
             apm_by_node = apm_rows(squash, NODE_SETS)
             apm_by_byte = apm_rows(squash, NODE_SETS * 256)
-        node_hashes = [((node + 1) * 0x9E3779B1) & slot_mask for node in range(NODE_SETS)]
         count_increments = [[1 if count < limit else 0 for count in range(256)]
                             for limit in self.counter_limits]
         match_confidence = [3 << 14] * MATCH_BUCKETS  # P(expected bit is right), 16 bits
         # Carried between kernel calls (primer, then data): word hash, match
-        # pointer, match length, match table, last 8 bytes.
-        state = [0, 0, 0, {}, 0]
+        # pointer, match length, match table, last 8 bytes, previous word.
+        state = [0, 0, 0, {}, 0, 0]
         shared_args = (history, tables, weights, stretch, squash, node_hashes, COUNTER_RATE,
                        count_increments, self.learning_rate, slot_mask, apm_by_node,
                        apm_by_byte, child, codes, match_confidence, byte_weight_sets,
@@ -241,6 +270,48 @@ class TreeContextMixCodec(Codec):
         decode_kernel(primer_length, end, *shared_args, decoder.low, decoder.high,
                       decoder.code, decoder.buf, decoder.pos)
         return bytes(history[primer_length:])
+
+
+class TreeContextMixCodec2(TreeContextMixCodec):
+    """TreeContextMixCodec with one Huffman tree per previous byte instead of
+    one tree for the whole input (see context_trees). After "q" the tree
+    puts "u" at the root, after a space the common first letters, so a byte
+    needs fewer decisions (4.4 instead of 5.3 on the course text sample) and
+    every context costs that much less time; the size stays about the same.
+    The trees are built from the primer and the transmitted code lengths,
+    which the decoder has too, so they cost no bytes. Without a primer all
+    the trees have the same shape and nothing is gained.
+
+    pair_weight: how much one occurrence of a byte pair in the primer
+    counts against the code lengths; pair_minimum: how often a byte must
+    follow the previous byte in the primer to get a place of its own."""
+    codec_id = 7
+
+    def __init__(self, contexts, table_bits=22, counter_limits=30, learning_rate=6,
+                 apm_rate=7, match_min_length=0, primer=0, previous_byte_mixer=0,
+                 context_modes=0, skip_threshold=0, pair_weight=256, pair_minimum=8):
+        if pair_weight < 1:
+            raise ValueError("pair_weight must be positive")
+        TreeContextMixCodec.__init__(self, contexts, table_bits, counter_limits, learning_rate,
+                                     apm_rate, match_min_length, primer, previous_byte_mixer,
+                                     context_modes, skip_threshold, pair_weight, pair_minimum)
+
+    def write_params(self, out):
+        TreeContextMixCodec.write_params(self, out)
+        write_varint(out, self.pair_weight)
+        write_varint(out, self.pair_minimum)
+
+    @classmethod
+    def read_params(cls, buf, pos):
+        codec, pos = super(TreeContextMixCodec2, cls).read_params(buf, pos)
+        codec.pair_weight, pos = read_varint(buf, pos)
+        codec.pair_minimum, pos = read_varint(buf, pos)
+        if codec.pair_weight < 1:
+            raise ValueError("pair_weight must be positive")
+        return codec, pos
+
+    def describe(self):
+        return "tree2" + TreeContextMixCodec.describe(self)[4:]
 
 
 # ---- Functions ---- #
@@ -310,6 +381,109 @@ def build_tree(code_lengths):
     return child, codes
 
 
+def tree_from_weights(weights, grouped=()):
+    """Huffman tree for the byte values with a non-zero weight. Returns
+    (child, codes) like build_tree. The root is node 0 and the nodes are
+    numbered breadth first with the heavier subtree on bit 0. Ties are
+    broken by byte value / creation order.
+
+    ``grouped``: (byte, weight inside the group) pairs, in byte order. These
+    bytes first get a Huffman tree of their own from the weights given
+    here; that subtree then takes part in the main tree as one item, with
+    the sum of its bytes' entries in ``weights``."""
+    grouped_bytes = set(symbol for symbol, _ in grouped)
+    heap = [(weight, symbol, ~symbol) for symbol, weight in enumerate(weights)
+            if weight and symbol not in grouped_bytes]
+    codes = [()] * 256
+    # merged[k]: the two subtrees of the k-th merge (heavier first); a
+    # subtree is ~byte for a leaf, else the number of an earlier merge.
+    merged = []
+
+    def merge_all(items):
+        heapq.heapify(items)
+        while len(items) > 1:
+            light_weight, _, light = heapq.heappop(items)
+            heavy_weight, _, heavy = heapq.heappop(items)
+            heapq.heappush(items, (light_weight + heavy_weight, 256 + len(merged), len(merged)))
+            merged.append((heavy, light))
+        return items[0]
+
+    if grouped:
+        _, order, subtree = merge_all([(weight, symbol, ~symbol) for symbol, weight in grouped])
+        heap.append((sum(weights[symbol] for symbol in grouped_bytes), order, subtree))
+    root = merge_all(heap)[2]
+    if root < 0:  # a single byte value
+        codes[~root] = (0,)
+        return [root, root], codes
+    child = [0] * (2 * len(merged))
+    nodes = [(root, ())]  # (merge number, bits from the root); grows below
+    for node, (merge, path) in enumerate(nodes):
+        for bit, subtree in enumerate(merged[merge]):
+            if subtree < 0:
+                child[2 * node + bit] = subtree
+                codes[~subtree] = path + (bit,)
+            else:
+                child[2 * node + bit] = len(nodes)
+                nodes.append((subtree, path + (bit,)))
+    return child, codes
+
+
+def context_trees(code_lengths, primer, pair_weight, pair_minimum, slot_mask):
+    """One Huffman tree per previous byte c. The bytes that follow c at
+    least pair_minimum times in the primer are the *likely* ones; each has
+    weight pair_weight * (its count after c) + 2^(MAX_CODE_LEN - its code
+    length). All other bytes of the input are grouped in one subtree shaped
+    by their code lengths alone (the same order-0 shape after every c),
+    which enters the tree as one item with their total weight. So likely
+    bytes sit near the root, and a byte that is unexpected after c costs
+    one "none of the likely ones" path plus its usual order-0 path. (Giving
+    every byte its own place by its primer count needs fewer decisions
+    still, but the rarely visited deep nodes then predict badly and the
+    output grows.)
+
+    Returns, indexed by the previous byte, the tuples (child, codes,
+    node_hashes, weight_sets): the tree as build_tree gives it, the slot
+    hash of each node and the number of each node's mixer weight set (see
+    TOP_DISTANCES). Previous bytes the primer does not have share one
+    tree."""
+    base_weights = [(1 << (MAX_CODE_LEN - length)) if length else 0 for length in code_lengths]
+    followers = {}
+    previous = 0
+    for byte in primer:
+        if previous not in followers:
+            followers[previous] = [0] * 256
+        followers[previous][byte] += 1
+        previous = byte
+
+    def tree(number, weights, grouped=()):
+        child, codes = tree_from_weights(weights, grouped)
+        node_count = len(child) >> 1
+        first = number * NODE_SETS + 1
+        node_hashes = [((first + node) * 0x9E3779B1) & slot_mask for node in range(node_count)]
+        # Children have larger numbers than their parent, so going backwards
+        # every node finds its heavier child already done.
+        top = [0] * node_count       # most likely byte below the node
+        distance = [0] * node_count  # steps down to it, less one
+        for node in range(node_count - 1, -1, -1):
+            heavy = child[2 * node]
+            if heavy < 0:
+                top[node] = ~heavy
+            else:
+                top[node] = top[heavy]
+                distance[node] = min(distance[heavy] + 1, TOP_DISTANCES - 1)
+        weight_sets = [top[node] + 256 * distance[node] for node in range(node_count)]
+        return child, codes, node_hashes, weight_sets
+
+    trees = [tree(0, base_weights)] * 256
+    for number, previous in enumerate(sorted(followers)):
+        counts = followers[previous]
+        weights = [pair_weight * counts[symbol] + base_weights[symbol] for symbol in range(256)]
+        unlikely = [(symbol, base_weights[symbol]) for symbol in range(256)
+                    if base_weights[symbol] and counts[symbol] < pair_minimum]
+        trees[previous] = tree(number + 1, weights, unlikely)
+    return trees
+
+
 def _length_coder(coder, code_lengths, encoding):
     """Codes the 256 code lengths (4 bits each, MSB first) with counters
     whose context is the previous length and the bits so far."""
@@ -357,13 +531,14 @@ def _history_target(name, bit):
 
 
 def _node_code(context_count, encoding, apm_rate, has_match, previous_byte_mixer, modes,
-               skip_threshold):
+               skip_threshold, per_byte_trees=False):
     """Generated statements that model and code one tree decision at `node`.
 
     modes[k]: DIRECT (adaptive counter in the slot), INDIRECT (bit history in
     the slot, mapped to a probability) or BOTH (history in the high 32 bits,
     counter in the low 32 bits; two mixer inputs)."""
-    lines = ["weight_set = weights[node + match_state_offset]",
+    lines = ["weight_set = weights[%s + match_state_offset]"
+             % ("weight_sets[node]" if per_byte_trees else "node"),
              "node_hash = node_hashes[node]"]
     inputs = []  # names of the stretched probabilities fed to the mixer
     for k in range(context_count):
@@ -542,7 +717,7 @@ def _train_node_code(context_count, modes):
     return lines
 
 
-def _match_start_lines():
+def _match_start_lines(sets_per_state):
     """Generated statements, run before each byte, that set up the direct
     match model: the expected byte's path in the tree and the mixer weight
     set for the match length."""
@@ -556,11 +731,11 @@ def _match_start_lines():
             "    else:",
             "        match_bucket = 32 + min(31, (match_length - 32) >> 3)",
             "    if match_length < 16:",
-            "        match_state_offset = %d" % NODE_SETS,
+            "        match_state_offset = %d" % sets_per_state,
             "    elif match_length < 32:",
-            "        match_state_offset = %d" % (2 * NODE_SETS),
+            "        match_state_offset = %d" % (2 * sets_per_state),
             "    else:",
-            "        match_state_offset = %d" % (3 * NODE_SETS),
+            "        match_state_offset = %d" % (3 * sets_per_state),
             "else:",
             "    expected_bit = -1",
             "    match_state_offset = 0"]
@@ -614,10 +789,15 @@ def tree_kernel_source(codec, encoding, train=False):
     min_length = 0
     if has_match_atom or has_match:
         min_length = max(match_atom_lengths + [codec.match_min_length])
-    head = ("def kernel(start, end, history, tables, weights, stretch, squash, node_hashes, "
+    has_previous_word = any(atom == (WORD, 1) for context in contexts for atom in context)
+    # With one tree per previous byte, the tree arguments are lists of 256.
+    tree_names = (("unused_hashes", "trees", "unused_codes") if codec.pair_weight
+                  else ("node_hashes", "child", "codes"))
+    head = ("def kernel(start, end, history, tables, weights, stretch, squash, %s, "
             "rate, count_increments, learning_rate, slot_mask, apm_by_node, apm_by_byte, "
-            "child, codes, match_confidence, byte_weight_sets, history_maps, history_next, "
-            "state, %s):" % ("low, high, out" if encoding else "low, high, code, buf, pos"))
+            "%s, %s, match_confidence, byte_weight_sets, history_maps, history_next, "
+            "state, %s):" % (tree_names + ("low, high, out" if encoding
+                                           else "low, high, code, buf, pos",)))
     lines = ["table%d = tables[%d]" % (k, k) for k in range(context_count)]
     lines += ["history_map%d = history_maps[%d]" % (k, k)
               for k in range(context_count) if modes[k] != DIRECT]
@@ -627,12 +807,15 @@ def tree_kernel_source(codec, encoding, train=False):
         lines.append("out_append = out.append")
     else:
         lines.append("next_byte = chain(buf[pos:], repeat(255)).__next__")
-    lines.append("word_hash, match_pointer, match_length, match_table, last_bytes = state")
+    lines.append("word_hash, match_pointer, match_length, match_table, last_bytes, "
+                 "previous_word = state")
     if has_match_atom:
         lines.append("match_value = 65536")
     lines.append("for position in range(start, end):")
 
     body = []
+    if codec.pair_weight:
+        body.append("child, codes, node_hashes, weight_sets = trees[last_bytes & 255]")
     shift = 64 - codec.table_bits
     for context_index, context in enumerate(contexts):
         if len(context) == 1 and context[0][0] == ORDER and 1 <= context[0][1] <= 8:
@@ -642,6 +825,15 @@ def tree_kernel_source(codec, encoding, train=False):
             body.append("context_hash%d = (((last_bytes & %d) ^ %d) * %d & %d) >> %d"
                         % (context_index, (1 << (8 * context[0][1])) - 1, seed, HASH_MUL,
                            MASK64, shift))
+        elif codec.pair_weight and len(context) == 1 and context[0][0] == WORD:
+            # (TreeContextMixCodec2 only, so older plans keep their hashes.)
+            # The word hash, or the word pair, hashed with one multiply.
+            seed = ((context_index + 1) * 0x2545F4914F6CDD1D) & MASK64
+            value = "word_hash"
+            if context[0][1] == 1:
+                value = "(word_hash + previous_word * %d)" % WORD_PAIR_MUL
+            body.append("context_hash%d = ((%s ^ %d) * %d & %d) >> %d"
+                        % (context_index, value, seed, HASH_MUL, MASK64, shift))
         else:
             body += context_hash_lines(context_index, context)
     if codec.apm_rate:
@@ -655,12 +847,14 @@ def tree_kernel_source(codec, encoding, train=False):
         if codec.previous_byte_mixer:
             body.insert(-2, "byte_weight_set = byte_weight_sets[last_bytes & 255]")
         if has_match:
-            body[-2:-2] = _match_start_lines()
+            body[-2:-2] = _match_start_lines(TREE_WEIGHT_SETS if codec.pair_weight
+                                             else NODE_SETS)
         else:
             body.insert(-2, "match_state_offset = 0")
         body += ["    " + line for line in _node_code(context_count, encoding, codec.apm_rate,
                                                         has_match, codec.previous_byte_mixer,
-                                                        modes, codec.skip_threshold)]
+                                                        modes, codec.skip_threshold,
+                                                        bool(codec.pair_weight))]
     body.append("byte = ~next_node")
     if not encoding:
         body.append("history[position] = byte")
@@ -673,9 +867,10 @@ def tree_kernel_source(codec, encoding, train=False):
     elif min_length:
         body += _match_update_lines(min_length, has_match_atom)
     if has_word:
-        body += word_update_lines()
+        body += word_update_lines(has_previous_word)
     lines += ["    " + line for line in body]
-    lines.append("state[:] = [word_hash, match_pointer, match_length, match_table, last_bytes]")
+    lines.append("state[:] = [word_hash, match_pointer, match_length, match_table, last_bytes, "
+                 "previous_word]")
     lines.append("return (low, high)" if encoding else "return None")
     return "\n".join([head] + ["    " + line for line in lines]) + "\n"
 

@@ -28,6 +28,7 @@ Description:
                   512-wide image; d=2: same lane of the previous 16-bit word)
       (POS, m)    the position modulo m (which byte of a record we are in)
       (WORD, 0)   hash of the letters of the current word (text)
+      (WORD, 1)   the current word together with the word before it
       (GRAD, w)   clamp(W + N - NW) for an image of width w (gradient predictor)
       (AVG, w)    (W + N) // 2 for an image of width w
       (MATCH, m)  match model: the byte that followed the last occurrence of
@@ -86,6 +87,7 @@ DEFAULT_COUNTER_RATE = (10, 15)
 
 MASK64 = (1 << 64) - 1
 HASH_MUL = 0x9E3779B97F4A7C15
+WORD_PAIR_MUL = 0x2F0B3A55  # spreads the previous word's hash in (WORD, 1)
 
 _LOGISTIC_TABLES = []  # [stretch, squash] once built
 
@@ -290,7 +292,11 @@ def atom_code(kind, arg):
     if kind == POS:
         return ["v = position %% %d" % arg]
     if kind == WORD:
-        return ["v = word_hash"]
+        if arg == 0:
+            return ["v = word_hash"]
+        if arg == 1:
+            return ["v = word_hash + previous_word * %d" % WORD_PAIR_MUL]
+        raise ValueError("unsupported WORD variant %d" % arg)
     if kind == MATCH:
         return ["v = match_value"]
     if kind == QBYTE:
@@ -473,15 +479,19 @@ def _match_update(min_length):
             "    match_value = 65536"]
 
 
-def word_update_lines():
+def word_update_lines(track_previous=False):
     """Generated statements that extend the hash of the current word with
-    ``byte`` (letters only, case-folded) or reset it after a non-letter."""
-    return ["if 65 <= byte <= 90:",
-            "    byte += 32",
-            "if 97 <= byte <= 122:",
-            "    word_hash = (word_hash * 263 + byte) & 4294967295",
-            "else:",
-            "    word_hash = 0"]
+    ``byte`` (letters only, case-folded) or reset it after a non-letter.
+    With ``track_previous``, a word that ends is kept in previous_word."""
+    lines = ["if 65 <= byte <= 90:",
+             "    byte += 32",
+             "if 97 <= byte <= 122:",
+             "    word_hash = (word_hash * 263 + byte) & 4294967295",
+             "else:"]
+    if track_previous:
+        lines += ["    if word_hash:",
+                  "        previous_word = word_hash"]
+    return lines + ["    word_hash = 0"]
 
 
 def context_hash_lines(context_index, context):
@@ -506,6 +516,7 @@ def kernel_source(contexts, encoding, apm=0):
     so encoder and decoder still produce bit-identical results."""
     context_count = len(contexts)
     has_word = any(kind == WORD for context in contexts for kind, _ in context)
+    has_previous_word = any(atom == (WORD, 1) for context in contexts for atom in context)
     match_lengths = [arg for context in contexts for kind, arg in context if kind == MATCH]
     match_min_length = max(match_lengths) if match_lengths else 0
     head = ("def kernel(history, n, tables, weights, stretch, squash, partial_hashes, rate, "
@@ -521,7 +532,7 @@ def kernel_source(contexts, encoding, apm=0):
     if match_min_length:
         lines += ["match_pointer = 0", "match_length = 0", "match_value = 1 << 16",
                   "match_table = {}"]
-    lines += ["word_hash = 0", "for position in range(n):"]
+    lines += ["word_hash = 0", "previous_word = 0", "for position in range(n):"]
 
     body = []
     for context_index, context in enumerate(contexts):
@@ -543,7 +554,7 @@ def kernel_source(contexts, encoding, apm=0):
     if match_min_length:
         body += _match_update(match_min_length)
     if has_word:
-        body += word_update_lines()
+        body += word_update_lines(has_previous_word)
     lines += ["    " + line for line in body]
     lines.append("return (low, high)" if encoding else "return None")
     return "\n".join([head] + ["    " + line for line in lines]) + "\n"
