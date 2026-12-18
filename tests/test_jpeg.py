@@ -22,11 +22,14 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "src"))
 
+from count_table_model import code_counts, new_coder  # noqa: E402
 from decode import decode  # noqa: E402
 from encode import encode  # noqa: E402
 from factory import Plan, pack, unpack  # noqa: E402
-from jpeg_codec import JpegCodec, _find_cuts  # noqa: E402
+from jpeg_codec import (JpegCodec, JpegCodec2, JpegCodec3, JpegCodec3Counts,  # noqa: E402
+                        _find_cuts)
 from jpeg_format import ZIGZAG, huffman_encode, parse_streams, stuff  # noqa: E402
+from rangecoder import BinaryDecoder, BinaryEncoder  # noqa: E402
 from tiff_transform import TiffOffsetsTransform  # noqa: E402
 
 
@@ -40,12 +43,13 @@ SAMPLE3 = os.path.join(ROOT, "data", "Samp3.bin")
 # ---- Classes ---- #
 
 class JpegRoundTrip(unittest.TestCase):
-    def codec_roundtrip(self, data):
-        plan = Plan(JpegCodec())
-        packed = pack(plan, len(data), plan.apply(data))
-        decoded_plan, length, payload, _ = unpack(packed)
-        self.assertEqual(decoded_plan.undo(payload, length), data)
-        return packed
+    def codec_roundtrip(self, data, codec_classes=(JpegCodec, JpegCodec2, JpegCodec3,
+                                                   JpegCodec3Counts)):
+        for codec_class in codec_classes:
+            plan = Plan(codec_class())
+            packed = pack(plan, len(data), plan.apply(data))
+            decoded_plan, length, payload, _ = unpack(packed)
+            self.assertEqual(decoded_plan.undo(payload, length), data)
 
     def test_synthetic_color(self):
         data = b"prefix bytes" + make_jpeg(48, 40, color=True, seed=1) + b"suffix"
@@ -88,8 +92,46 @@ class JpegRoundTrip(unittest.TestCase):
             self.skipTest("no Samp3.bin in data/")
         with open(SAMPLE3, "rb") as f:
             data = f.read()
-        for cut in (12000, 61500, 61600, len(data) - 1):
-            self.codec_roundtrip(data[:cut])
+        # cuts inside the byte-count table, the JPEG headers and the scans
+        for cut in (1000, 3001, 12000, 61500, 61600, len(data) - 1):
+            self.codec_roundtrip(data[:cut], (JpegCodec3Counts,))
+
+    def test_tiff_with_count_table(self):
+        jpeg = make_jpeg(32, 32, color=True, seed=9)
+        counts = [len(jpeg)] * 3 + [1664] * 5
+        header = bytearray(b"II*\x00" + struct.pack("<I", 8))
+        header += struct.pack("<H", 4)
+        header += struct.pack("<HHII", 256, 3, 1, 64)
+        header += struct.pack("<HHII", 322, 3, 1, 16)
+        header += struct.pack("<HHII", 324, 4, 8, 100)
+        header += struct.pack("<HHII", 325, 4, 8, 132)
+        header += struct.pack("<I", 0)
+        header += bytes(100 - len(header))
+        header += struct.pack("<8I", *[200 + k for k in range(8)])
+        header += struct.pack("<8I", *counts)
+        data = bytes(header) + jpeg
+        for cut in (len(data), 140, 150):
+            self.codec_roundtrip(data[:cut], (JpegCodec3Counts,))
+
+
+class CountTable(unittest.TestCase):
+    def roundtrip(self, values, width):
+        encoder = BinaryEncoder()
+        code_counts(new_coder(encoder=encoder), list(values), width)
+        payload = encoder.finish()
+        decoded = [0] * len(values)
+        code_counts(new_coder(decoder=BinaryDecoder(payload, 0)), decoded, width)
+        self.assertEqual(decoded, values)
+        return len(payload)
+
+    def test_values(self):
+        rng = random.Random(10)
+        self.roundtrip([], 3)
+        self.roundtrip([0, 0, 1, 0xFFFFFFFF, 1 << 31, 5, 5, 5], 1)
+        self.roundtrip([rng.getrandbits(rng.randrange(33)) for _ in range(500)], 7)
+        grid = [50000 + rng.randrange(-2000, 2000) if column < 20 - row else 1664
+                for row in range(20) for column in range(20)]
+        self.assertLess(self.roundtrip(grid, 20), 2 * len(grid))
 
 
 class TiffOffsets(unittest.TestCase):

@@ -87,26 +87,37 @@ def _overlaps(span, others):
     return any(start < other_end and other_start < end for other_start, other_end in others)
 
 
-def _find_tables(data, base):
-    """[(endian, offsets_pos, counts_pos, usable_count)] in absolute positions
-    of ``data``, or [] if there is nothing safe to transform."""
+def _read_directory(data, base):
+    """(endian, directory start, directory end, {tag: (type, count, value)})
+    of the first TIFF directory of a TIFF file starting at ``base``, or None."""
     length = len(data)
     if base + 8 > length or bytes(data[base:base + 4]) not in (b"II*\x00", b"MM\x00*"):
-        return []
+        return None
     endian = "<" if data[base] == 0x49 else ">"
     directory, = struct.unpack_from(endian + "I", data, base + 4)
     directory += base
     if directory + 2 > length:
-        return []
+        return None
     entry_count, = struct.unpack_from(endian + "H", data, directory)
     directory_end = directory + 2 + 12 * entry_count + 4
     if directory_end > length:
-        return []
+        return None
     tags = {}
     for k in range(entry_count):
         tag, field_type, count, value = struct.unpack_from(endian + "HHII", data,
                                                            directory + 2 + 12 * k)
         tags[tag] = (field_type, count, value)
+    return endian, directory, directory_end, tags
+
+
+def _find_tables(data, base):
+    """[(endian, offsets_pos, counts_pos, usable_count)] in absolute positions
+    of ``data``, or [] if there is nothing safe to transform."""
+    directory_info = _read_directory(data, base)
+    if directory_info is None:
+        return []
+    endian, directory, directory_end, tags = directory_info
+    length = len(data)
     used = [(directory, directory_end), (base, base + 8)]
     tables = []
     for offsets_tag, counts_tag in TAG_PAIRS:
@@ -131,3 +142,36 @@ def _find_tables(data, base):
         used += [offsets_span, counts_span]
         tables.append((endian, offsets_pos, counts_pos, usable))
     return tables
+
+
+def _short_or_long(field, endian):
+    """Value of a one-number SHORT (type 3) or LONG (type 4) tag, else 0."""
+    field_type, count, value = field
+    if count != 1 or field_type not in (3, 4):
+        return 0
+    if field_type == 3 and endian == ">":
+        value >>= 16  # a big-endian SHORT sits in the first two bytes
+    return value & 0xFFFF if field_type == 3 else value
+
+
+def find_count_table(data, search_limit=4096):
+    """The first TIFF tile/strip byte-count table in ``data``, for
+    count_table_model: (position, number of entries that fit in the data,
+    endian, entries per row) or None. The TIFF file may start anywhere in the
+    first ``search_limit`` bytes (after a wrapper such as a .mat header)."""
+    for signature in (b"II*\x00", b"MM\x00*"):
+        base = data.find(signature, 0, search_limit + 4)
+        while base >= 0:
+            tables = _find_tables(data, base)
+            if tables:
+                endian, _, counts_pos, usable = tables[0]
+                tags = _read_directory(data, base)[3]
+                width = 1
+                if 324 in tags:  # tiles: tiles per row = ceil(image width / tile width)
+                    image_width = _short_or_long(tags.get(256, (0, 0, 0)), endian)
+                    tile_width = _short_or_long(tags.get(322, (0, 0, 0)), endian)
+                    if image_width and tile_width:
+                        width = -(-image_width // tile_width)
+                return counts_pos, usable, endian, width
+            base = data.find(signature, base + 1, search_limit + 4)
+    return None
