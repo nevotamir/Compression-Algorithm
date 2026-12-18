@@ -150,6 +150,17 @@ class JpegCodec2(JpegCodec):
         return "jpeg2[%s]" % self.inner.describe()
 
 
+class JpegCodec3(JpegCodec):
+    """Same container, coefficient model version 3 (sharper position
+    statistics for the interior zero flags and the edge sizes and mantissas;
+    about 8% slower than version 2)."""
+    codec_id = 5
+    model_version = 3
+
+    def describe(self):
+        return "jpeg3[%s]" % self.inner.describe()
+
+
 # ---- Functions ---- #
 
 def _rebuild_scan(blocks, info, tail_bit_count, tail, lone_ff):
