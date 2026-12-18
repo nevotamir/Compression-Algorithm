@@ -26,22 +26,31 @@ Description:
     Payload:
         varint  length of the remaining bytes
         varint  length of the inner codec payload, then that payload
+        (JpegCodec3Counts only) varint 1 + position of the byte-count table
+                in the remaining bytes, or 0 if none was cut out; if one was:
+                varint entries, 1 byte (1 = big-endian), varint entries per row
         varint  number of cut scans; per scan:
                   varint index of the scan among those parsed from the
                          remaining bytes, varint complete MCUs,
                   varint leftover bit count, leftover bits (big-endian bytes),
                   1 byte: 1 if the scan ended with a lone 0xFF byte
-        arithmetic-coded coefficients of all cut scans (to the end)
+        arithmetic-coded byte-count table (if any), then the coefficients of
+        all cut scans (to the end)
 """
 
 # ---- Imports ---- #
 
+import struct
+
 from bitio import read_varint, write_varint
 from cm_codec import ORDER, ContextMixCodec
 from codec_base import Codec
+from count_table_model import code_counts
+from count_table_model import new_coder as new_count_coder
 from jpeg_format import destuff, huffman_decode, huffman_encode, parse_streams, stuff
 from jpeg_model import BitCoder, code_scan
 from rangecoder import BinaryDecoder, BinaryEncoder
+from tiff_transform import find_count_table
 
 
 # ---- Constants ---- #
@@ -58,7 +67,8 @@ class ScanCut(object):
 
 class JpegCodec(Codec):
     codec_id = 2
-    model_version = 1  # jpeg_model.code_scan version
+    model_version = 1     # jpeg_model.code_scan version
+    count_table = False   # code a TIFF byte-count table with count_table_model
 
     def __init__(self, inner=None):
         # inner: ContextMixCodec for the bytes that are not JPEG scans
@@ -82,11 +92,24 @@ class JpegCodec(Codec):
         data = bytes(data)
         cuts = _find_cuts(data)
         rest = _cut_out(data, cuts)
+        table = find_count_table(rest) if self.count_table else None
+        if table:
+            table_pos, table_length, endian, width = table
+            counts = list(struct.unpack_from("%s%dI" % (endian, table_length), rest, table_pos))
+            rest = rest[:table_pos] + rest[table_pos + 4 * table_length:]
         inner_payload = self.inner.encode(rest)
         out = bytearray()
         write_varint(out, len(rest))
         write_varint(out, len(inner_payload))
         out += inner_payload
+        if self.count_table:
+            if table:
+                write_varint(out, table_pos + 1)
+                write_varint(out, table_length)
+                out.append(1 if endian == ">" else 0)
+                write_varint(out, width)
+            else:
+                write_varint(out, 0)
         write_varint(out, len(cuts))
         for cut in cuts:
             write_varint(out, cut.index)
@@ -94,8 +117,10 @@ class JpegCodec(Codec):
             write_varint(out, cut.tail_bit_count)
             out += cut.tail.to_bytes((cut.tail_bit_count + 7) >> 3, "big")
             out.append(1 if cut.lone_ff else 0)
-        if cuts:
+        if cuts or table:
             encoder = BinaryEncoder()
+            if table:
+                code_counts(new_count_coder(encoder=encoder), counts, width)
             coder = BitCoder(encoder=encoder)
             for cut in cuts:
                 code_scan(coder, cut.info, cut.blocks, self.model_version)
@@ -108,11 +133,16 @@ class JpegCodec(Codec):
         inner_length, pos = read_varint(payload, pos)
         rest = self.inner.decode(payload[pos:pos + inner_length], rest_length)
         pos += inner_length
+        table_pos = 0
+        if self.count_table:
+            table_pos, pos = read_varint(payload, pos)
+            if table_pos:
+                table_length, pos = read_varint(payload, pos)
+                endian = ">" if payload[pos] else "<"
+                pos += 1
+                width, pos = read_varint(payload, pos)
         cut_count, pos = read_varint(payload, pos)
-        if not cut_count:
-            return rest
-        infos = parse_streams(rest)
-        cuts = []
+        scans = []
         for _ in range(cut_count):
             index, pos = read_varint(payload, pos)
             mcus, pos = read_varint(payload, pos)
@@ -122,10 +152,25 @@ class JpegCodec(Codec):
             pos += tail_byte_count
             lone_ff = payload[pos]
             pos += 1
+            scans.append((index, mcus, tail_bit_count, tail, lone_ff))
+        if not cut_count and not table_pos:
+            return rest
+        decoder = BinaryDecoder(payload, pos)
+        if table_pos:
+            counts = [0] * table_length
+            code_counts(new_count_coder(decoder=decoder), counts, width)
+            table_pos -= 1
+            rest = (rest[:table_pos] + struct.pack("%s%dI" % (endian, table_length), *counts)
+                    + rest[table_pos:])
+        if not cut_count:
+            return rest
+        infos = parse_streams(rest)
+        cuts = []
+        for index, mcus, tail_bit_count, tail, lone_ff in scans:
             info = infos[index]
             blocks = [[0] * 64 for _ in range(mcus * len(info.block_layout()))]
             cuts.append((info, blocks, tail_bit_count, tail, lone_ff))
-        coder = BitCoder(decoder=BinaryDecoder(payload, pos))
+        coder = BitCoder(decoder=decoder)
         for info, blocks, _, _, _ in cuts:
             code_scan(coder, info, blocks, self.model_version)
         out = bytearray()
@@ -159,6 +204,17 @@ class JpegCodec3(JpegCodec):
 
     def describe(self):
         return "jpeg3[%s]" % self.inner.describe()
+
+
+class JpegCodec3Counts(JpegCodec3):
+    """JpegCodec3, plus the TIFF tile/strip byte-count table (if the data has
+    one) cut out of the remaining bytes and coded as numbers by
+    count_table_model instead of by the inner byte model."""
+    codec_id = 6
+    count_table = True
+
+    def describe(self):
+        return "jpeg3c[%s]" % self.inner.describe()
 
 
 # ---- Functions ---- #

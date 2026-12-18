@@ -29,7 +29,7 @@ Description:
 
 from bitio import read_varint, write_varint
 from cm_codec import ContextMixCodec
-from jpeg_codec import JpegCodec, JpegCodec2, JpegCodec3
+from jpeg_codec import JpegCodec, JpegCodec2, JpegCodec3, JpegCodec3Counts
 from mat_template import read_diffs, write_diffs
 from raw_codec import RawCodec
 from tiff_transform import TiffOffsetsTransform
@@ -41,7 +41,7 @@ from transforms import DeltaTransform, LaneSplitTransform
 
 CODECS = {cls.codec_id: cls for cls in (RawCodec, ContextMixCodec, JpegCodec,
                                          TreeContextMixCodec, JpegCodec2,
-                                         JpegCodec3)}
+                                         JpegCodec3, JpegCodec3Counts)}
 TRANSFORMS = {cls.transform_id: cls for cls in (DeltaTransform, LaneSplitTransform,
                                                 TiffOffsetsTransform)}
 

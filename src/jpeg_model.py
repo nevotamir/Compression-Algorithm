@@ -122,9 +122,12 @@ class BitCoder(object):
     16-bit probability << 7 | 7-bit update count. code2/3/4 are written out
     per input count because this is the innermost loop of the JPEG codec."""
 
-    def __init__(self, encoder=None, decoder=None):
-        self.counters = [32768 << 7] * TABLE_SIZE
-        self.weights = [INITIAL_WEIGHT] * (WEIGHT_SETS * 3)
+    def __init__(self, encoder=None, decoder=None, table_size=TABLE_SIZE,
+                 weight_sets=WEIGHT_SETS):
+        # table_size / weight_sets: other models (count_table_model) reuse
+        # the coder with tables of their own size
+        self.counters = [32768 << 7] * table_size
+        self.weights = [INITIAL_WEIGHT] * (weight_sets * 3)
         self.stretch, self.squash = logistic_tables()
         self.decoding = decoder is not None
         self.encode_bit = encoder.encode if encoder is not None else None
