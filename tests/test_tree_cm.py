@@ -56,9 +56,10 @@ class TreeCodecRoundTrip(unittest.TestCase):
     def test_text_plan_options(self):
         variants = [
             dict(),
-            dict(match_min=5, mix2=1, skip=60),
-            dict(match_min=5, primer=2, ind=(INDIRECT << 6) | (INDIRECT << 8)),
-            dict(apm_rate=7, ind=(BOTH << 0) | (INDIRECT << 4), limits=[255, 20, 5, 30, 30]),
+            dict(match_min_length=5, previous_byte_mixer=1, skip_threshold=60),
+            dict(match_min_length=5, primer=2, context_modes=(INDIRECT << 6) | (INDIRECT << 8)),
+            dict(apm_rate=7, context_modes=(BOTH << 0) | (INDIRECT << 4),
+                 counter_limits=[255, 20, 5, 30, 30]),
         ]
         for kw in variants:
             codec = TreeContextMixCodec(TEXT_CONTEXTS, table_bits=16, **kw)
@@ -69,7 +70,7 @@ class TreeCodecRoundTrip(unittest.TestCase):
     def test_record_contexts(self):
         codec = TreeContextMixCodec([[(POS, 2), (BYTE, 1)], [(POS, 2), (ORDER, 2)],
                                      [(POS, 2), (MEAN, 2 + (32 << 8))]],
-                                    table_bits=16, apm_rate=7, mix2=1)
+                                    table_bits=16, apm_rate=7, previous_byte_mixer=1)
         rng = random.Random(9)
         data = bytes(b for _ in range(2000) for b in (0, 48 * rng.randrange(4) + rng.randrange(3)))
         self.check(codec, data)
@@ -77,14 +78,15 @@ class TreeCodecRoundTrip(unittest.TestCase):
     def test_primer_helps_english(self):
         text = (b"The town was founded in 1851 and it is the county seat. "
                 b"See also [[List of towns]] and [[Category:Towns]].\n") * 3
-        plain = TreeContextMixCodec(TEXT_CONTEXTS, table_bits=18, match_min=5)
-        primed = TreeContextMixCodec(TEXT_CONTEXTS, table_bits=18, match_min=5, primer=2)
+        plain = TreeContextMixCodec(TEXT_CONTEXTS, table_bits=18, match_min_length=5)
+        primed = TreeContextMixCodec(TEXT_CONTEXTS, table_bits=18, match_min_length=5, primer=2)
         self.assertLess(len(self.check(primed, text)), len(self.check(plain, text)))
 
     def test_header_round_trip(self):
-        codec = TreeContextMixCodec(TEXT_CONTEXTS, limits=[30, 30, 20, 10, 60], lr=5,
-                                    apm_rate=6, match_min=5, primer=2, mix2=1,
-                                    ind=INDIRECT << 8, skip=60)
+        codec = TreeContextMixCodec(TEXT_CONTEXTS, counter_limits=[30, 30, 20, 10, 60],
+                                    learning_rate=5,
+                                    apm_rate=6, match_min_length=5, primer=2, previous_byte_mixer=1,
+                                    context_modes=INDIRECT << 8, skip_threshold=60)
         out = bytearray()
         codec.write_params(out)
         back, pos = TreeContextMixCodec.read_params(bytes(out), 0)

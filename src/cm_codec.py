@@ -33,6 +33,8 @@ Description:
                   (a coarse version, so pairs of them do not dilute the stats)
       (MEAN, a)   4 x mean of the last a >> 8 bytes, a & 255 apart (the local
                   level of a slowly varying signal)
+      (TICK, a)   drift of big-endian 16-bit values around a clock grid
+                  (see _tick_code)
     The analyzer chooses the context list per file; the list is stored in the
     header, so the decoder builds the same model.
 
@@ -75,7 +77,7 @@ RATE = [int(65536 / (n + 1.5)) for n in range(64)]
 MASK64 = (1 << 64) - 1
 HASH_MUL = 0x9E3779B97F4A7C15
 
-_TABLE_CACHE = []  # [stretch, squash] once built
+_LOGISTIC_TABLES = []  # [stretch, squash] once built
 
 
 # ---- Classes ---- #
@@ -83,91 +85,118 @@ _TABLE_CACHE = []  # [stretch, squash] once built
 class ContextMixCodec(Codec):
     codec_id = 1
 
-    def __init__(self, contexts, table_bits=22, limit=30, lr=6, apm=0):
+    def __init__(self, contexts, table_bits=22, counter_limit=30, learning_rate=6, apm=0):
         # contexts: list of contexts, each a list of (kind, arg) atoms
-        self.contexts = [tuple(tuple(a) for a in c) for c in contexts]
-        self.table_bits = table_bits
-        self.limit = limit  # max counter count (caps adaptation slowness)
-        self.lr = lr        # mixer learning rate
-        self.apm = apm      # 0: no APM stage, else rate | (context order << 4)
+        self.contexts = [tuple(tuple(atom) for atom in context) for context in contexts]
+        self.table_bits = table_bits        # each context table has 2^table_bits slots
+        self.counter_limit = counter_limit  # max update count (caps adaptation slowness)
+        self.learning_rate = learning_rate  # mixer learning rate
+        self.apm = apm                      # 0: no APM stage, else rate | (context order << 4)
 
     # ---- header ------------------------------------------------------------
     def write_params(self, out):
         write_varint(out, self.table_bits)
-        write_varint(out, self.limit)
-        write_varint(out, self.lr)
-        write_varint(out, len(self.contexts))
-        for ctx in self.contexts:
-            write_varint(out, len(ctx))
-            for kind, arg in ctx:
-                write_varint(out, kind)
-                write_varint(out, arg)
+        write_varint(out, self.counter_limit)
+        write_varint(out, self.learning_rate)
+        write_contexts(out, self.contexts)
         write_varint(out, self.apm)
 
     @classmethod
     def read_params(cls, buf, pos):
         table_bits, pos = read_varint(buf, pos)
-        limit, pos = read_varint(buf, pos)
-        lr, pos = read_varint(buf, pos)
-        nctx, pos = read_varint(buf, pos)
+        counter_limit, pos = read_varint(buf, pos)
+        learning_rate, pos = read_varint(buf, pos)
+        context_count, pos = read_varint(buf, pos)
         contexts = []
-        for _ in range(nctx):
-            natoms, pos = read_varint(buf, pos)
-            ctx = []
-            for _ in range(natoms):
-                kind, pos = read_varint(buf, pos)
-                arg, pos = read_varint(buf, pos)
-                ctx.append((kind, arg))
-            contexts.append(ctx)
+        for _ in range(context_count):
+            context, pos = read_context(buf, pos)
+            contexts.append(context)
         apm, pos = read_varint(buf, pos)
-        return cls(contexts, table_bits, limit, lr, apm), pos
+        return cls(contexts, table_bits, counter_limit, learning_rate, apm), pos
 
     def describe(self):
-        return " ".join(
-            "+".join("%s%d" % (ATOM_NAMES[k], a) for k, a in c) or "ORDER0"
-            for c in self.contexts)
+        return describe_contexts(self.contexts)
 
     # ---- coding ------------------------------------------------------------
     def encode(self, data):
-        enc = BinaryEncoder()
-        self._run(bytearray(data), len(data), enc, None)
-        return enc.finish()
+        encoder = BinaryEncoder()
+        self._run(bytearray(data), len(data), encoder, None)
+        return encoder.finish()
 
     def decode(self, payload, n):
-        dec = BinaryDecoder(payload)
-        hist = bytearray(n)
-        self._run(hist, n, None, dec)
-        return bytes(hist)
+        decoder = BinaryDecoder(payload)
+        history = bytearray(n)
+        self._run(history, n, None, decoder)
+        return bytes(history)
 
-    def _run(self, hist, n, enc, dec):
-        """Code (enc) or decode (dec) n bytes through a generated kernel."""
-        nc = len(self.contexts)
-        mask = (1 << self.table_bits) - 1
+    def _run(self, history, n, encoder, decoder):
+        """Code (encoder) or decode (decoder) n bytes through a generated
+        kernel. When decoding, ``history`` is filled in."""
+        context_count = len(self.contexts)
+        slot_mask = (1 << self.table_bits) - 1
         stretch, squash = logistic_tables()
         # Each slot: 16-bit probability << 6 | 6-bit update count.
-        tables = [array('i', [2048 << 10]) * (mask + 1) for _ in range(nc)]
-        weights = [[(1 << 16) * 3 // 10] * nc for _ in range(256)]
+        tables = [array('i', [2048 << 10]) * (slot_mask + 1) for _ in range(context_count)]
+        weights = [[(1 << 16) * 3 // 10] * context_count for _ in range(256)]
         apm_table = None
         if self.apm:
-            row = array('i', [squash[min(4095, (j - 16) * 128 + 2048)] * 16
-                              for j in range(33)])
-            apm_table = row * (256 * 256 if self.apm >> 4 else 256)
-        # Per-c0 part of the slot index, already masked:
-        # (h + c0 * K) & mask == ((h & mask) + ((c0 * K) & mask)) & mask.
-        cmul = [(c0 * 0x9E3779B1) & mask for c0 in range(256)]
-        # Counter count after one more update, as an increment (0 or 1).
-        inc = [1 if cnt < self.limit else 0 for cnt in range(64)]
-        kernel = build_kernel(self.contexts, enc is not None, self.apm)
-        args = (hist, n, tables, weights, stretch, squash, cmul, RATE, inc,
-                self.lr, mask, apm_table)
-        if enc is not None:
-            x1, x2 = kernel(*args, enc.x1, enc.x2, enc.out)
-            enc.x1, enc.x2 = x1, x2
+            apm_table = apm_rows(squash, 256 * 256 if self.apm >> 4 else 256)
+        # Per-partial-byte part of the slot index, already masked:
+        # (h + c * K) & mask == ((h & mask) + ((c * K) & mask)) & mask.
+        partial_hashes = [(partial * 0x9E3779B1) & slot_mask for partial in range(256)]
+        # Update count after one more update, as an increment (0 or 1).
+        count_increments = [1 if count < self.counter_limit else 0 for count in range(64)]
+        kernel = build_kernel(self.contexts, encoder is not None, self.apm)
+        args = (history, n, tables, weights, stretch, squash, partial_hashes, RATE,
+                count_increments, self.learning_rate, slot_mask, apm_table)
+        if encoder is not None:
+            encoder.low, encoder.high = kernel(*args, encoder.low, encoder.high, encoder.out)
         else:
-            kernel(*args, dec.x, dec.buf, dec.pos)
+            kernel(*args, decoder.code, decoder.buf, decoder.pos)
 
 
 # ---- Functions ---- #
+
+def write_contexts(out, contexts):
+    """Write a context list: its length, then per context its atoms."""
+    write_varint(out, len(contexts))
+    for context in contexts:
+        write_context(out, context)
+
+
+def write_context(out, context):
+    write_varint(out, len(context))
+    for kind, arg in context:
+        write_varint(out, kind)
+        write_varint(out, arg)
+
+
+def read_context(buf, pos):
+    """Inverse of ``write_context``. Returns (list of (kind, arg), pos)."""
+    atom_count, pos = read_varint(buf, pos)
+    context = []
+    for _ in range(atom_count):
+        kind, pos = read_varint(buf, pos)
+        arg, pos = read_varint(buf, pos)
+        context.append((kind, arg))
+    return context, pos
+
+
+def describe_contexts(contexts):
+    """Readable context list for logs, e.g. 'ORDER1 POS2+BYTE1'."""
+    return " ".join(
+        "+".join("%s%d" % (ATOM_NAMES[kind], arg) for kind, arg in context) or "ORDER0"
+        for context in contexts)
+
+
+def apm_rows(squash, row_count):
+    """APM table of ``row_count`` rows. A row maps 33 buckets of the stretched
+    input probability (-2048..2048 in steps of 128) to a probability, scaled
+    by 16; every row starts as the identity map."""
+    row = array('i', [squash[min(4095, (bucket - 16) * 128 + 2048)] * 16
+                      for bucket in range(33)])
+    return row * row_count
+
 
 def squash_int(d):
     """4096 / (1 + e^(-d/256)) for d in [-2047, 2047], piecewise linear."""
@@ -175,9 +204,9 @@ def squash_int(d):
         return 4095
     if d < -2047:
         return 1
-    w = d & 127
-    i = (d >> 7) + 16
-    return (SQUASH_POINTS[i] * (128 - w) + SQUASH_POINTS[i + 1] * w + 64) >> 7
+    weight = d & 127
+    index = (d >> 7) + 16
+    return (SQUASH_POINTS[index] * (128 - weight) + SQUASH_POINTS[index + 1] * weight + 64) >> 7
 
 
 def build_squash_table():
@@ -188,215 +217,244 @@ def build_squash_table():
 def build_stretch_table():
     """STRETCH[p] = ln(p / (1 - p)) * 256 for 12-bit p (inverse of squash)."""
     table = [0] * 4096
-    pi = 0
-    for x in range(-2047, 2048):
-        v = squash_int(x)
-        for i in range(pi, v + 1):
-            table[i] = x
-        pi = v + 1
-    for i in range(pi, 4096):
+    next_p = 0
+    for d in range(-2047, 2048):
+        p = squash_int(d)
+        for i in range(next_p, p + 1):
+            table[i] = d
+        next_p = p + 1
+    for i in range(next_p, 4096):
         table[i] = 2047
     return table
 
 
 def logistic_tables():
     """Returns (stretch, squash), built once per process."""
-    if not _TABLE_CACHE:
-        _TABLE_CACHE.extend([build_stretch_table(), build_squash_table()])
-    return _TABLE_CACHE[0], _TABLE_CACHE[1]
+    if not _LOGISTIC_TABLES:
+        _LOGISTIC_TABLES.extend([build_stretch_table(), build_squash_table()])
+    return _LOGISTIC_TABLES[0], _LOGISTIC_TABLES[1]
 
 
-def _atom_code(kind, arg):
-    """Statements that leave the value of one context atom in `v` (the value
-    for the byte at position i). Same semantics as the reference model."""
+def clamp_line(name, low, high):
+    """Generated statement that clamps variable ``name`` to [low, high]."""
+    return "%s = %d if %s < %d else (%d if %s > %d else %s)" % (
+        name, low, name, low, high, name, high, name)
+
+
+def atom_code(kind, arg):
+    """Generated statements that leave the value of one context atom in `v`,
+    for the byte at `position` of `history`. Same semantics as the reference
+    model in tests/test_cm_kernel.py."""
     if kind == ORDER:
         if arg == 0:
             return ["v = 1"]
         if arg == 1:
-            return ["v = hist[i - 1] + 256 if i else 1"]
+            return ["v = history[position - 1] + 256 if position else 1"]
         # The previous `arg` bytes as a little-endian number plus a length
         # marker; near the start only the bytes that exist are used.
-        return ["if i >= %d:" % arg,
-                "    v = int.from_bytes(hist[i - %d:i], 'little') + %d" % (arg, 1 << (8 * arg)),
+        return ["if position >= %d:" % arg,
+                "    v = int.from_bytes(history[position - %d:position], 'little') + %d"
+                % (arg, 1 << (8 * arg)),
                 "else:",
-                "    v = int.from_bytes(hist[0:i], 'little') + (1 << (8 * i))"]
+                "    v = int.from_bytes(history[0:position], 'little') + (1 << (8 * position))"]
     if kind == BYTE:
         if arg == 0:
-            return ["v = hist[i]"]
-        return ["v = hist[i - %d] if i >= %d else 256" % (arg, arg)]
+            return ["v = history[position]"]
+        return ["v = history[position - %d] if position >= %d else 256" % (arg, arg)]
     if kind == POS:
-        return ["v = i %% %d" % arg]
+        return ["v = position %% %d" % arg]
     if kind == WORD:
-        return ["v = word"]
+        return ["v = word_hash"]
     if kind == MATCH:
-        return ["v = mv"]
+        return ["v = match_value"]
     if kind == QBYTE:
-        d, shift = arg >> 3, arg & 7
-        return ["v = (hist[i - %d] >> %d) if i >= %d else 256" % (d, shift, d)]
+        distance, shift = arg >> 3, arg & 7
+        return ["v = (history[position - %d] >> %d) if position >= %d else 256"
+                % (distance, shift, distance)]
     if kind == MEAN:
         # 4 x the mean of the last `count` bytes `stride` apart (a local level)
         stride, count = arg & 255, arg >> 8
-        return ["v = (sum(hist[i - %d:i:%d]) << 2) // %d if i >= %d else 1024"
-                % (stride * count, stride, count, stride * count)]
+        span = stride * count
+        return ["v = (sum(history[position - %d:position:%d]) << 2) // %d if position >= %d"
+                " else 1024" % (span, stride, count, span)]
     if kind == TICK:
         return _tick_code(arg)
     if kind == GRAD or kind == AVG:
-        lines = ["w_ = hist[i - 1] if i >= 1 else 0",
-                 "n_ = hist[i - %d] if i >= %d else w_" % (arg, arg)]
+        width = arg
+        lines = ["left = history[position - 1] if position >= 1 else 0",
+                 "above = history[position - %d] if position >= %d else left" % (width, width)]
         if kind == AVG:
-            return lines + ["v = (w_ + n_) >> 1"]
-        return lines + ["nw = hist[i - %d] if i > %d else n_" % (arg + 1, arg),
-                        "v = w_ + n_ - nw",
-                        "v = 0 if v < 0 else (255 if v > 255 else v)"]
+            return lines + ["v = (left + above) >> 1"]
+        return lines + ["above_left = history[position - %d] if position > %d else above"
+                        % (width + 1, width),
+                        "v = left + above - above_left",
+                        clamp_line("v", 0, 255)]
     raise ValueError("unknown context atom %d" % kind)
 
 
 def _tick_code(arg):
     """TICK atom for big-endian 16-bit records whose values sit near
-    multiples of a period P (event times on a clock grid). Each previous
-    value x is split as x = m * P + r with |r| <= P / 2. Two parts, chosen
-    by ``arg >> 12``:
-      0  the drift of r per period over the last K records (small r only),
-         in 1/8 units, clamped to -8..8, combined with r of the last record
-      1  the drift alone
-      2  r of the last record alone (clamped to -20..20)
-      3  m of the last 1 and 2 records (each clamped to 0..7) and the drift
-    arg = P | K << 6 | part << 12 (P < 64, K < 64)."""
-    period, count, part = arg & 63, (arg >> 6) & 63, arg >> 12
+    multiples of a period P (event times on a clock grid). Each of the last
+    K whole records holds x = m * P + r with |r| <= P / 2; for those with a
+    small r (|r| <= 8) the atom is the drift sum(r) / sum(m), in 1/8 units,
+    clamped to -8..8.
+
+    arg = P | K << 6 | 1 << 12 (P < 64, K < 64). The 1 << 12 bit marks this
+    variant and is kept so stored plans stay the same; other values of the
+    top bits were experiments and are not supported."""
+    period, count, variant = arg & 63, (arg >> 6) & 63, arg >> 12
+    if variant != 1:
+        raise ValueError("unsupported TICK variant %d" % variant)
     half = period >> 1
-    lines = ["i0 = i - (i & 1)",
-             "x_ = (hist[i0 - 2] << 8 | hist[i0 - 1]) if i0 >= 2 else 0",
-             "m_ = (x_ + %d) // %d" % (half, period),
-             "r_ = x_ - m_ * %d" % period]
-    if part == 4:
-        # mean phase of the last K record boundaries relative to the current
-        # one (phases within +-10 only), and r of the last record
-        lines += ["acc = sd = nd = 0",
-                  "for j_ in range(i0 - 2, (i0 - %d if i0 >= %d else 0) - 1, -2):" % (2 * count + 2, 2 * count + 2),
-                  "    acc += hist[j_] << 8 | hist[j_ + 1]",
-                  "    ph = (%d - acc) %% %d - %d" % (half, period, half),
-                  "    if -10 <= ph <= 10:",
-                  "        sd += ph",
-                  "        nd += 1",
-                  "d_ = (2 * sd + nd) // (2 * nd) if nd else 0",
-                  "d_ = -6 if d_ < -6 else (6 if d_ > 6 else d_)",
-                  "r_ = -6 if r_ < -6 else (6 if r_ > 6 else r_)",
-                  "v = (d_ + 6) * 13 + r_ + 6"]
-        return lines
-    if part != 2:
-        lines += ["sr = sm = 0",
-                  "for j_ in range(i0 - %d if i0 >= %d else 0, i0, 2):" % (2 * count, 2 * count),
-                  "    y_ = hist[j_] << 8 | hist[j_ + 1]",
-                  "    k_ = (y_ + %d) // %d" % (half, period),
-                  "    e_ = y_ - k_ * %d" % period,
-                  "    if -8 <= e_ <= 8:",
-                  "        sr += e_",
-                  "        sm += k_",
-                  "q_ = (sr * 8) // sm if sm else 0",
-                  "q_ = -8 if q_ < -8 else (8 if q_ > 8 else q_)"]
-    lines.append("r_ = -20 if r_ < -20 else (20 if r_ > 20 else r_)")
-    if part == 0:
-        lines.append("v = (q_ + 8) * 64 + r_ + 20")
-    elif part == 1:
-        lines.append("v = q_ + 8")
-    elif part == 2:
-        lines.append("v = r_ + 20")
-    else:
-        lines += ["x2_ = (hist[i0 - 4] << 8 | hist[i0 - 3]) if i0 >= 4 else 0",
-                  "m2_ = (x2_ + %d) // %d" % (half, period),
-                  "v = ((q_ + 8) * 8 + (m_ if m_ < 7 else 7)) * 8 + (m2_ if m2_ < 7 else 7)"]
+    first = 2 * count
+    return ["record_start = position - (position & 1)",
+            "tick_error_sum = tick_multiple_sum = 0",
+            "for tick_position in range(record_start - %d if record_start >= %d else 0, "
+            "record_start, 2):" % (first, first),
+            "    tick_value = history[tick_position] << 8 | history[tick_position + 1]",
+            "    tick_multiple = (tick_value + %d) // %d" % (half, period),
+            "    tick_error = tick_value - tick_multiple * %d" % period,
+            "    if -8 <= tick_error <= 8:",
+            "        tick_error_sum += tick_error",
+            "        tick_multiple_sum += tick_multiple",
+            "drift = (tick_error_sum * 8) // tick_multiple_sum if tick_multiple_sum else 0",
+            clamp_line("drift", -8, 8),
+            "v = drift + 8"]
+
+
+def range_coder_shift_lines(encoding):
+    """Generated loop that shifts out the settled top bytes of the arithmetic
+    coder's interval (BinaryEncoder.encode / BinaryDecoder.decode inlined)."""
+    lines = ["while (low ^ high) < 16777216:"]
+    if encoding:
+        lines.append("    out_append(high >> 24)")
+    lines += ["    low = (low << 8) & 4294967295",
+              "    high = ((high << 8) & 4294967295) | 255"]
+    if not encoding:
+        lines.append("    code = ((code << 8) & 4294967295) | next_byte()")
     return lines
 
 
-def _bit_code(nc, j, encoding, apm):
-    """Statements that model and code bit j (7 = most significant) of the
-    current byte, then update every counter and mixer weight."""
-    ks = range(nc)
-    L = ["ws = weights[c0]",
-         "cm = cmul[c0]"]
-    for k in ks:
-        L += ["i%d = (H%d + cm) & mask" % (k, k),
-              "v%d = t%d[i%d]" % (k, k, k),
-              "s%d = stretch[v%d >> 10]" % (k, k)]
-    L += ["dot = (%s) >> 16" % " + ".join("ws[%d] * s%d" % (k, k) for k in ks),
-          "if dot > 2047:",
-          "    dot = 2047",
-          "elif dot < -2047:",
-          "    dot = -2047",
-          "pr = squash[dot + 2048]"]
+def _bit_code(context_count, bit_index, encoding, apm):
+    """Generated statements that model and code bit ``bit_index`` (7 = most
+    significant) of the current byte, then update every counter and mixer
+    weight."""
+    contexts = range(context_count)
+    lines = ["weight_set = weights[partial]",
+             "partial_hash = partial_hashes[partial]"]
+    for k in contexts:
+        lines += ["slot%d = (context_hash%d + partial_hash) & slot_mask" % (k, k),
+                  "counter%d = table%d[slot%d]" % (k, k, k),
+                  "stretched%d = stretch[counter%d >> 10]" % (k, k)]
+    lines += ["dot = (%s) >> 16" % " + ".join("weight_set[%d] * stretched%d" % (k, k)
+                                              for k in contexts),
+              "if dot > 2047:",
+              "    dot = 2047",
+              "elif dot < -2047:",
+              "    dot = -2047",
+              "p_mix = squash[dot + 2048]"]
     if apm:
-        # Secondary estimation: refine pr by an order-1 table indexed by
-        # (previous byte, partial byte, pr bucket), interpolating 2 buckets.
-        L += ["sa = stretch[pr] + 2048",
-              "wa = sa & 127",
-              "ia = abase + c0 * 33 + (sa >> 7)",
-              "pa = (at[ia] * (128 - wa) + at[ia + 1] * wa) >> 11",
-              "pf = (pr + 3 * pa) >> 2",
-              "if pf < 1:",
-              "    pf = 1",
-              "elif pf > 4095:",
-              "    pf = 4095",
-              "ia += wa >> 6",
-              "xmid = x1 + ((x2 - x1) >> 12) * pf"]
+        # Secondary estimation: refine p_mix by the APM row of (previous byte,
+        # partial byte), interpolating between the 2 nearest buckets.
+        lines += ["apm_input = stretch[p_mix] + 2048",
+                  "apm_weight = apm_input & 127",
+                  "apm_index = apm_base + partial * 33 + (apm_input >> 7)",
+                  "p_apm = (apm_table[apm_index] * (128 - apm_weight)"
+                  " + apm_table[apm_index + 1] * apm_weight) >> 11",
+                  "p_final = (p_mix + 3 * p_apm) >> 2",
+                  "if p_final < 1:",
+                  "    p_final = 1",
+                  "elif p_final > 4095:",
+                  "    p_final = 4095",
+                  # the bucket nearer to the input is the one that learns
+                  "apm_index += apm_weight >> 6",
+                  "middle = low + ((high - low) >> 12) * p_final"]
     else:
-        L.append("xmid = x1 + ((x2 - x1) >> 12) * pr")
-    L.append("if byte & %d:" % (1 << j) if encoding else "if x <= xmid:")
+        lines.append("middle = low + ((high - low) >> 12) * p_mix")
+    lines.append("if byte & %d:" % (1 << bit_index) if encoding else "if code <= middle:")
 
     def learn(bit):
-        out = ["x2 = xmid" if bit else "x1 = xmid + 1",
-               "err = %s * lr" % ("(4096 - pr)" if bit else "-pr")]
+        out = ["high = middle" if bit else "low = middle + 1",
+               "error = %s * learning_rate" % ("(4096 - p_mix)" if bit else "-p_mix")]
         if apm:
             rate = apm & 15
             target = (1 << 16) + (1 << rate) - 2 if bit else 0
-            out.append("at[ia] += (%d - at[ia]) >> %d" % (target, rate))
-        for k in ks:
-            out.append("ws[%d] += (s%d * err) >> 14" % (k, k))
-        for k in ks:
-            p = "(v%d >> 6)" % k
-            delta = ("(65535 - %s)" % p) if bit else ("-%s" % p)
-            out += ["c = v%d & 63" % k,
-                    "t%d[i%d] = v%d + (((%s * rate[c]) >> 16) << 6) + inc[c]"
-                    % (k, k, k, delta)]
-        out.append("c0 += c0 + 1" if bit else "c0 += c0")
-        return ["    " + s for s in out]
+            out.append("apm_table[apm_index] += (%d - apm_table[apm_index]) >> %d"
+                       % (target, rate))
+        for k in contexts:
+            out.append("weight_set[%d] += (stretched%d * error) >> 14" % (k, k))
+        for k in contexts:
+            probability = "(counter%d >> 6)" % k
+            delta = ("(65535 - %s)" % probability) if bit else ("-%s" % probability)
+            out += ["count = counter%d & 63" % k,
+                    "table%d[slot%d] = counter%d + (((%s * rate[count]) >> 16) << 6)"
+                    " + count_increments[count]" % (k, k, k, delta)]
+        out.append("partial += partial + 1" if bit else "partial += partial")
+        return ["    " + line for line in out]
 
-    L += learn(1) + ["else:"] + learn(0)
-    L += ["while (x1 ^ x2) < 16777216:",
-          "    x1 = (x1 << 8) & 4294967295",
-          "    x2 = ((x2 << 8) & 4294967295) | 255"]
-    if encoding:
-        # x2 >> 24 of the pre-shift value, as BinaryEncoder.encode does.
-        L.insert(len(L) - 2, "    out_append(x2 >> 24)")
-    else:
-        L.append("    x = ((x << 8) & 4294967295) | next_byte()")
-    return L
+    lines += learn(1) + ["else:"] + learn(0)
+    lines += range_coder_shift_lines(encoding)
+    return lines
 
 
-def _match_update(minlen):
-    """Statements run after each byte to follow the longest recent repeat.
+def _match_update(min_length):
+    """Generated statements run after each byte to follow the longest recent
+    repeat.
 
-    mtab maps a hash of the last `minlen` bytes to the position after them.
-    While the byte at mptr keeps matching, the match grows; otherwise it is
-    looked up again. mv (the MATCH atom) is the byte the match predicts plus
-    its length bucket, or 1 << 16 when there is no match."""
-    return ["if mlen and hist[mptr] == byte:",
-            "    mlen += 1",
-            "    mptr += 1",
+    match_table maps the last `min_length` bytes to the position after them.
+    While the byte at match_pointer keeps matching, the match grows;
+    otherwise it is looked up again. match_value (the MATCH atom) is the byte
+    the match predicts plus its length bucket, or 1 << 16 when there is no
+    match."""
+    return ["if match_length and history[match_pointer] == byte:",
+            "    match_length += 1",
+            "    match_pointer += 1",
             "else:",
-            "    mlen = 0",
-            "if i >= %d:" % (minlen - 1),
-            "    mh = hist[i - %d:i + 1]" % (minlen - 1),
-            "    mh = int.from_bytes(mh, 'little')",
-            "    if not mlen:",
-            "        mptr = mtab.get(mh, 0)",
-            "        if mptr:",
-            "            mlen = 1",
-            "            while mlen < 32 and mptr - mlen > 0 and "
-            "hist[mptr - mlen - 1] == hist[i - mlen]:",
-            "                mlen += 1",
-            "    mtab[mh] = i + 1",
-            "mv = (hist[mptr] | ((mlen if mlen < 16 else (16 + (mlen >> 3) if mlen < 256 else 48)) << 8)) "
-            "if mlen else 65536"]
+            "    match_length = 0",
+            "if position >= %d:" % (min_length - 1),
+            "    match_key = int.from_bytes(history[position - %d:position + 1], 'little')"
+            % (min_length - 1),
+            "    if not match_length:",
+            "        match_pointer = match_table.get(match_key, 0)",
+            "        if match_pointer:",
+            "            match_length = 1",
+            "            while (match_length < 32 and match_pointer - match_length > 0 and",
+            "                   history[match_pointer - match_length - 1]"
+            " == history[position - match_length]):",
+            "                match_length += 1",
+            "    match_table[match_key] = position + 1",
+            "if match_length:",
+            "    if match_length < 16:",
+            "        length_bucket = match_length",
+            "    elif match_length < 256:",
+            "        length_bucket = 16 + (match_length >> 3)",
+            "    else:",
+            "        length_bucket = 48",
+            "    match_value = history[match_pointer] | (length_bucket << 8)",
+            "else:",
+            "    match_value = 65536"]
+
+
+def word_update_lines():
+    """Generated statements that extend the hash of the current word with
+    ``byte`` (letters only, case-folded) or reset it after a non-letter."""
+    return ["if 65 <= byte <= 90:",
+            "    byte += 32",
+            "if 97 <= byte <= 122:",
+            "    word_hash = (word_hash * 263 + byte) & 4294967295",
+            "else:",
+            "    word_hash = 0"]
+
+
+def context_hash_lines(context_index, context):
+    """Generated statements that hash the atoms of one context into
+    ``context_hash<context_index>`` (a slot index before the per-bit part)."""
+    lines = ["h = %d" % ((context_index + 1) * 0x2545F4914F6CDD1D)]
+    for kind, arg in context:
+        lines += atom_code(kind, arg)
+        lines.append("h = ((h ^ v) * %d + %d) & %d" % (HASH_MUL, kind, MASK64))
+    lines.append("context_hash%d = ((h >> 20) ^ (h >> 41)) & slot_mask" % context_index)
+    return lines
 
 
 def kernel_source(contexts, encoding, apm=0):
@@ -408,59 +466,58 @@ def kernel_source(contexts, encoding, apm=0):
     computation with every loop over contexts and over the 8 bits of a byte
     unrolled, the context hashes inlined and the arithmetic coder inlined,
     so encoder and decoder still produce bit-identical results."""
-    nc = len(contexts)
-    has_word = any(k == WORD for c in contexts for k, _ in c)
-    match_min = [a for c in contexts for k, a in c if k == MATCH]
-    match_min = max(match_min) if match_min else 0
-    head = ("def kernel(hist, n, tables, weights, stretch, squash, cmul, rate, "
-            "inc, lr, mask, at, %s):" % ("x1, x2, out" if encoding else "x, buf, pos"))
-    L = []
-    for k in range(nc):
-        L.append("t%d = tables[%d]" % (k, k))
+    context_count = len(contexts)
+    has_word = any(kind == WORD for context in contexts for kind, _ in context)
+    match_lengths = [arg for context in contexts for kind, arg in context if kind == MATCH]
+    match_min_length = max(match_lengths) if match_lengths else 0
+    head = ("def kernel(history, n, tables, weights, stretch, squash, partial_hashes, rate, "
+            "count_increments, learning_rate, slot_mask, apm_table, %s):"
+            % ("low, high, out" if encoding else "code, buf, pos"))
+    lines = ["table%d = tables[%d]" % (k, k) for k in range(context_count)]
     if encoding:
-        L.append("out_append = out.append")
+        lines.append("out_append = out.append")
     else:
-        L += ["x1 = 0", "x2 = 4294967295",
-              "next_byte = chain(buf[pos:], repeat(255)).__next__"]
-    L += ["word = 0", "for i in range(n):"]
-    if match_min:
-        L[-1:-1] = ["mptr = 0", "mlen = 0", "mv = 1 << 16", "mtab = {}"]
+        lines += ["low = 0",
+                  "high = 4294967295",
+                  "next_byte = chain(buf[pos:], repeat(255)).__next__"]
+    if match_min_length:
+        lines += ["match_pointer = 0", "match_length = 0", "match_value = 1 << 16",
+                  "match_table = {}"]
+    lines += ["word_hash = 0", "for position in range(n):"]
+
     body = []
-    for ci, ctx in enumerate(contexts):
-        h = (ci + 1) * 0x2545F4914F6CDD1D
-        body.append("h = %d" % h)
-        for kind, arg in ctx:
-            body += _atom_code(kind, arg)
-            body.append("h = ((h ^ v) * %d + %d) & %d" % (HASH_MUL, kind, MASK64))
-        body.append("H%d = ((h >> 20) ^ (h >> 41)) & mask" % ci)
+    for context_index, context in enumerate(contexts):
+        body += context_hash_lines(context_index, context)
     if apm:
         # apm = rate | order << 4: order 1 uses the previous byte as context
-        body.append("abase = (hist[i - 1] if i else 0) * 8448" if apm >> 4 else "abase = 0")
+        if apm >> 4:
+            body.append("apm_base = (history[position - 1] if position else 0) * 8448")
+        else:
+            body.append("apm_base = 0")
     if encoding:
-        body.append("byte = hist[i]")
-    body.append("c0 = 1")
-    for j in range(7, -1, -1):
-        body += _bit_code(nc, j, encoding, apm)
-    body.append("byte = c0 & 255")
+        body.append("byte = history[position]")
+    body.append("partial = 1")
+    for bit_index in range(7, -1, -1):
+        body += _bit_code(context_count, bit_index, encoding, apm)
+    body.append("byte = partial & 255")
     if not encoding:
-        body.append("hist[i] = byte")
-    if match_min:
-        body += _match_update(match_min)
+        body.append("history[position] = byte")
+    if match_min_length:
+        body += _match_update(match_min_length)
     if has_word:
-        body += ["if 65 <= byte <= 90:",
-                 "    byte += 32",
-                 "if 97 <= byte <= 122:",
-                 "    word = (word * 263 + byte) & 4294967295",
-                 "else:",
-                 "    word = 0"]
-    L += ["    " + s for s in body]
-    L.append("return (x1, x2)" if encoding else "return None")
-    return "\n".join([head] + ["    " + s for s in L]) + "\n"
+        body += word_update_lines()
+    lines += ["    " + line for line in body]
+    lines.append("return (low, high)" if encoding else "return None")
+    return "\n".join([head] + ["    " + line for line in lines]) + "\n"
+
+
+def compile_kernel(source, filename):
+    """Compile generated kernel source and return its ``kernel`` function."""
+    namespace = {"chain": chain, "repeat": repeat}
+    exec(compile(source, filename, "exec"), namespace)
+    return namespace["kernel"]
 
 
 def build_kernel(contexts, encoding, apm=0):
     """Compiles kernel_source at run time and returns the kernel function."""
-    namespace = {"chain": chain, "repeat": repeat}
-    exec(compile(kernel_source(contexts, encoding, apm), "<cm-kernel>", "exec"),
-         namespace)
-    return namespace["kernel"]
+    return compile_kernel(kernel_source(contexts, encoding, apm), "<cm-kernel>")

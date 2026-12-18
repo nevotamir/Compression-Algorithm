@@ -24,12 +24,12 @@ def write_varint(out, value):
     if value < 0:
         raise ValueError("varint must be non-negative")
     while True:
-        b = value & 0x7F
+        low_bits = value & 0x7F
         value >>= 7
         if value:
-            out.append(b | 0x80)
+            out.append(low_bits | 0x80)
         else:
-            out.append(b)
+            out.append(low_bits)
             return
 
 
@@ -38,9 +38,9 @@ def read_varint(buf, pos):
     value = 0
     shift = 0
     while True:
-        b = buf[pos]
+        byte = buf[pos]
         pos += 1
-        value |= (b & 0x7F) << shift
-        if b < 0x80:
+        value |= (byte & 0x7F) << shift
+        if byte < 0x80:
             return value, pos
         shift += 7

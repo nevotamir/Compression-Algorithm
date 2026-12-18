@@ -46,7 +46,7 @@ APM_ORDER1 = 7 + 16  # same, plus the previous byte as context
 
 def text_plan():
     return Plan(ContextMixCodec([[(ORDER, 1)], [(ORDER, 2)], [(ORDER, 4)],
-                                 [(WORD, 0)], [(MATCH, 5)]], lr=9), name="text")
+                                 [(WORD, 0)], [(MATCH, 5)]], learning_rate=9), name="text")
 
 
 def tree_text_plan(primer=2):
@@ -54,11 +54,11 @@ def tree_text_plan(primer=2):
     # order 4 and the current word as bit histories (indirect), a direct
     # match model (repeats of >= 5 bytes), a second mixer weight set chosen
     # by the previous byte, and (for English) the built-in wiki primer.
-    ind = (INDIRECT << 6) | (INDIRECT << 8)
+    modes = (INDIRECT << 6) | (INDIRECT << 8)
     return Plan(TreeContextMixCodec([[(ORDER, 1)], [(ORDER, 2)], [(ORDER, 3)],
                                      [(ORDER, 4)], [(WORD, 0)]],
-                                    lr=5, apm_rate=0, match_min=5, primer=primer,
-                                    mix2=1, ind=ind, skip=60),
+                                    learning_rate=5, apm_rate=0, match_min_length=5, primer=primer,
+                                    previous_byte_mixer=1, context_modes=modes, skip_threshold=60),
                 name="text-tree")
 
 
@@ -68,7 +68,8 @@ def tree_words_plan(w):
     # faster-adapting counters (limit 15). About 30% faster than words_plan.
     return Plan(TreeContextMixCodec([[(POS, w), (BYTE, 1)], [(POS, w), (ORDER, w)],
                                      [(POS, w), (MEAN, w + (32 << 8))]],
-                                    limits=15, lr=6, apm_rate=7, mix2=1),
+                                    counter_limits=15, learning_rate=6, apm_rate=7,
+                                    previous_byte_mixer=1),
                 name="words-tree")
 
 
@@ -81,7 +82,8 @@ def tree_tick_plan(period):
                                      [(POS, 2), (MEAN, 2 + (32 << 8))],
                                      [(POS, 2), (TICK, period | (32 << 6) | (1 << 12)),
                                       (BYTE, 1)]],
-                                    limits=15, lr=6, apm_rate=7, mix2=1),
+                                    counter_limits=15, learning_rate=6, apm_rate=7,
+                                    previous_byte_mixer=1),
                 name="words-tick")
 
 
@@ -104,7 +106,7 @@ def image_plan2(w):
     # slower-settling counters (limit 62).
     return Plan(ContextMixCodec([[(ORDER, 2)], [(BYTE, w)], [(GRAD, w)],
                                  [(QBYTE, 8 + 2), (QBYTE, w * 8 + 2)], [(BYTE, 1)]],
-                                limit=62, apm=APM_ORDER1),
+                                counter_limit=62, apm=APM_ORDER1),
                 name="image")
 
 
