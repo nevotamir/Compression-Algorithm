@@ -34,30 +34,31 @@ DEFAULT_FILES = [os.path.join(ROOT, "data", "Samp%d.bin" % i) for i in range(1, 
 
 def main(argv):
     write_lengths = "--lengths" in argv
-    files = [a for a in argv if not a.startswith("--")] or DEFAULT_FILES
+    files = [arg for arg in argv if not arg.startswith("--")] or DEFAULT_FILES
     sizes = []
     total_in = total_out = 0
     for path in files:
-        with open(path, "rb") as f:
-            data = f.read()
+        with open(path, "rb") as file:
+            data = file.read()
         notes = []
-        t0 = time.time()
-        enc = encode(data, log=notes.append)
-        t1 = time.time()
-        ok = decode(enc) == data
-        t2 = time.time()
-        sizes.append(len(enc))
+        start = time.time()
+        encoded = encode(data, log=notes.append)
+        encoded_at = time.time()
+        ok = decode(encoded) == data
+        decoded_at = time.time()
+        sizes.append(len(encoded))
         total_in += len(data)
-        total_out += len(enc)
+        total_out += len(encoded)
         print("%-10s %7d -> %7d  (%5.2f bpc)  enc %.2fs dec %.2fs total %.2fs  %s"
-              % (os.path.basename(path), len(data), len(enc),
-                 8.0 * len(enc) / max(1, len(data)), t1 - t0, t2 - t1, t2 - t0,
+              % (os.path.basename(path), len(data), len(encoded),
+                 8.0 * len(encoded) / max(1, len(data)), encoded_at - start,
+                 decoded_at - encoded_at, decoded_at - start,
                  "OK" if ok else "ROUND-TRIP FAILED"))
         print("           " + notes[-1])
     print("total      %7d -> %7d" % (total_in, total_out))
     if write_lengths:
-        with open(os.path.join(ROOT, "lengths.txt"), "w") as f:
-            f.write(",".join(str(s) for s in sizes))
+        with open(os.path.join(ROOT, "lengths.txt"), "w") as file:
+            file.write(",".join(str(size) for size in sizes))
         print("wrote lengths.txt")
 
 

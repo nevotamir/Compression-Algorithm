@@ -41,26 +41,27 @@ class AugmentedQuick(unittest.TestCase):
         samples = load_samples(DATA_DIR)
         if not samples:
             self.skipTest("samples not in data/")
-        items = [it for it in build_dataset(samples, include_large=False)
-                 if len(it[2]) <= QUICK_MAX_SIZE]
+        items = [(name, group, data)
+                 for name, group, data in build_dataset(samples, include_large=False)
+                 if len(data) <= QUICK_MAX_SIZE]
         self.assertGreater(len(items), 50)
         for name, group, data in items:
             with self.subTest(item=name, group=group):
-                enc = encode(data)
-                self.assertEqual(decode(enc), data)
-                self.assertLessEqual(len(enc), len(data) + GROWTH_ALLOWED)
+                encoded = encode(data)
+                self.assertEqual(decode(encoded), data)
+                self.assertLessEqual(len(encoded), len(data) + GROWTH_ALLOWED)
 
     def test_dataset_is_deterministic(self):
         samples = load_samples(DATA_DIR)
         if not samples:
             self.skipTest("samples not in data/")
-        a = build_dataset(samples, include_large=False)
-        b = build_dataset(samples, include_large=False)
-        self.assertEqual([(n, d) for n, _, d in a], [(n, d) for n, _, d in b])
+        first = build_dataset(samples, include_large=False)
+        second = build_dataset(samples, include_large=False)
+        self.assertEqual([(name, data) for name, _, data in first],
+                         [(name, data) for name, _, data in second])
 
 
 # ---- Functions ---- #
-
 
 if __name__ == "__main__":
     unittest.main()

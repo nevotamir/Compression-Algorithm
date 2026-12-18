@@ -42,9 +42,9 @@ class GeneralFilesTest(unittest.TestCase):
     def test_generated_round_trip(self):
         for name, data in sorted(generated_files(SCALE).items()):
             with self.subTest(file=name, size=len(data)):
-                enc = encode(data)
-                self.assertEqual(decode(enc), data)
-                self.assertLessEqual(len(enc), len(data) + GROW_SLACK)
+                encoded = encode(data)
+                self.assertEqual(decode(encoded), data)
+                self.assertLessEqual(len(encoded), len(data) + GROW_SLACK)
 
 
 # ---- Functions ---- #

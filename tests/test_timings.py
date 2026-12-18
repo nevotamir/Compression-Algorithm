@@ -46,11 +46,12 @@ class SampleTimings(unittest.TestCase):
             self.skipTest("%s not in data/" % os.path.basename(path))
         with open(path, "rb") as f:
             data = f.read()
-        prof = profile_file(data, os.path.basename(path))
-        sys.stderr.write("\n" + prof.report() + "\n")
-        self.assertTrue(prof.ok, "round trip failed")
-        self.assertLess(prof.total_s, TIME_LIMIT,
-                        "encode+decode took %.2fs, limit %.0fs" % (prof.total_s, TIME_LIMIT))
+        profile = profile_file(data, os.path.basename(path))
+        sys.stderr.write("\n" + profile.report() + "\n")
+        self.assertTrue(profile.ok, "round trip failed")
+        self.assertLess(profile.total_seconds, TIME_LIMIT,
+                        "encode+decode took %.2fs, limit %.0fs"
+                        % (profile.total_seconds, TIME_LIMIT))
 
     def test_samp1(self):
         self.check(SAMPLES[0])
@@ -71,14 +72,14 @@ class ProfilerSelfTest(unittest.TestCase):
     def test_restores_patches(self):
         before = (encode_mod.encode, decode_mod.decode, encode_mod.choose_plan)
         data = b"hello profiler " * 50
-        prof = profile_file(data, "small", fine=True)
-        self.assertTrue(prof.ok)
+        profile = profile_file(data, "small", fine=True)
+        self.assertTrue(profile.ok)
         self.assertEqual(before, (encode_mod.encode, decode_mod.decode, encode_mod.choose_plan))
-        names = [row[1] for row in prof.enc_tree.rows()]
+        names = [row[1] for row in profile.encode_tree.rows()]
         self.assertIn("choose_plan", names)
         # Text goes through the tree codec (tree_cm.py).
         self.assertIn("build_tree_kernel", names)
-        self.assertIn("TreeContextMixCodec.decode", [row[1] for row in prof.dec_tree.rows()])
+        self.assertIn("TreeContextMixCodec.decode", [row[1] for row in profile.decode_tree.rows()])
 
 
 # ---- Functions ---- #
@@ -107,17 +108,17 @@ def main(argv):
     for path in files:
         with open(path, "rb") as f:
             data = f.read()
-        prof = profile_file(data, os.path.basename(path), repeat=repeat, fine=fine)
-        print(prof.report())
+        profile = profile_file(data, os.path.basename(path), repeat=repeat, fine=fine)
+        print(profile.report())
         if use_cprofile:
-            pr = cProfile.Profile()
-            pr.enable()
+            profiler = cProfile.Profile()
+            profiler.enable()
             decode_mod.decode(encode_mod.encode(data))
-            pr.disable()
-            pstats.Stats(pr, stream=sys.stdout).sort_stats("tottime").print_stats(15)
+            profiler.disable()
+            pstats.Stats(profiler, stream=sys.stdout).sort_stats("tottime").print_stats(15)
         print("")
-        worst = max(worst, prof.total_s)
-        failed = failed or not prof.ok or prof.total_s >= TIME_LIMIT
+        worst = max(worst, profile.total_seconds)
+        failed = failed or not profile.ok or profile.total_seconds >= TIME_LIMIT
     print("slowest file: %.2fs of %.0fs limit (%s)"
           % (worst, TIME_LIMIT, "FAIL" if failed else "OK"))
     return 1 if failed else 0

@@ -63,33 +63,33 @@ class StageTree(object):
         self.calls = {}   # path tuple -> count
         self.order = []   # paths in first-seen order, for printing
 
-    def wrap(self, name, fn):
+    def wrap(self, name, function):
         tree = self
 
         def timed(*args, **kwargs):
             tree.stack.append(name)
             path = tuple(tree.stack)
-            t0 = clock()
+            start = clock()
             try:
-                return fn(*args, **kwargs)
+                return function(*args, **kwargs)
             finally:
-                dt = clock() - t0
+                elapsed = clock() - start
                 tree.stack.pop()
                 if path not in tree.times:
                     tree.times[path] = 0.0
                     tree.calls[path] = 0
                     tree.order.append(path)
-                tree.times[path] += dt
+                tree.times[path] += elapsed
                 tree.calls[path] += 1
-        timed.__wrapped__ = fn
+        timed.__wrapped__ = function
         return timed
 
     def rows(self):
         """(depth, name, seconds, calls, self_seconds) in tree order."""
         out = []
         for path in self._sorted_paths():
-            child = sum(t for p, t in self.times.items()
-                        if len(p) == len(path) + 1 and p[:-1] == path)
+            child = sum(seconds for other, seconds in self.times.items()
+                        if len(other) == len(path) + 1 and other[:-1] == path)
             out.append((len(path) - 1, path[-1], self.times[path],
                         self.calls[path], self.times[path] - child))
         return out
@@ -99,10 +99,10 @@ class StageTree(object):
         result = []
 
         def visit(prefix):
-            for p in self.order:
-                if len(p) == len(prefix) + 1 and p[:-1] == prefix:
-                    result.append(p)
-                    visit(p)
+            for path in self.order:
+                if len(path) == len(prefix) + 1 and path[:-1] == prefix:
+                    result.append(path)
+                    visit(path)
         visit(())
         return result
 
@@ -126,35 +126,38 @@ class Patcher(object):
 class FileProfile(object):
     """Result of ``profile_file``: plain times plus the stage trees."""
 
-    def __init__(self, name, n_in, n_out, ok, enc_s, dec_s, enc_tree, dec_tree, log):
+    def __init__(self, name, input_length, output_length, ok, encode_seconds, decode_seconds,
+                 encode_tree, decode_tree, log):
         self.name = name
-        self.n_in = n_in
-        self.n_out = n_out
+        self.input_length = input_length
+        self.output_length = output_length
         self.ok = ok
-        self.enc_s = enc_s
-        self.dec_s = dec_s
-        self.enc_tree = enc_tree
-        self.dec_tree = dec_tree
+        self.encode_seconds = encode_seconds
+        self.decode_seconds = decode_seconds
+        self.encode_tree = encode_tree
+        self.decode_tree = decode_tree
         self.log = log
 
     @property
-    def total_s(self):
-        return self.enc_s + self.dec_s
+    def total_seconds(self):
+        return self.encode_seconds + self.decode_seconds
 
     def report(self):
         lines = ["%s  %d -> %d bytes  enc %.2fs  dec %.2fs  total %.2fs (%.0f%% of %.0fs limit)  %s"
-                 % (self.name, self.n_in, self.n_out, self.enc_s, self.dec_s, self.total_s,
-                    100.0 * self.total_s / TIME_LIMIT, TIME_LIMIT,
+                 % (self.name, self.input_length, self.output_length, self.encode_seconds,
+                    self.decode_seconds, self.total_seconds,
+                    100.0 * self.total_seconds / TIME_LIMIT, TIME_LIMIT,
                     "OK" if self.ok else "ROUND-TRIP FAILED")]
         if self.log:
             lines.append("  " + self.log[-1])
         lines.append("  %-44s %8s %7s %8s %6s" % ("stage (instrumented run)", "incl s",
                                                   "calls", "self s", "%"))
-        for tree in (self.enc_tree, self.dec_tree):
-            top = sum(t for p, t in tree.times.items() if len(p) == 1) or 1e-9
-            for depth, name, secs, calls, self_s in tree.rows():
+        for tree in (self.encode_tree, self.decode_tree):
+            top = sum(seconds for path, seconds in tree.times.items() if len(path) == 1) or 1e-9
+            for depth, name, seconds, calls, self_seconds in tree.rows():
                 lines.append("  %-44s %8.3f %7d %8.3f %5.1f%%"
-                             % ("  " * depth + name, secs, calls, self_s, 100.0 * secs / top))
+                             % ("  " * depth + name, seconds, calls, self_seconds,
+                                100.0 * seconds / top))
         return "\n".join(lines)
 
 
@@ -162,61 +165,62 @@ class FileProfile(object):
 
 def _instrument(tree, fine):
     """Wrap every pipeline stage with a timer. Returns the Patcher to undo it."""
-    p = Patcher()
-    w = tree.wrap
-    p.set(encode_mod, "encode", w("encode", encode_mod.encode))
-    p.set(decode_mod, "decode", w("decode", decode_mod.decode))
+    patcher = Patcher()
+    wrap = tree.wrap
+    patcher.set(encode_mod, "encode", wrap("encode", encode_mod.encode))
+    patcher.set(decode_mod, "decode", wrap("decode", decode_mod.decode))
     # names bound by "from x import y" must be patched where they are used
-    p.set(encode_mod, "choose_plan", w("choose_plan", encode_mod.choose_plan))
-    p.set(encode_mod, "pack", w("pack", encode_mod.pack))
-    p.set(encode_mod, "fallback_plan", w("fallback_plan", encode_mod.fallback_plan))
-    p.set(decode_mod, "unpack", w("unpack", decode_mod.unpack))
-    p.set(analysis, "analyze", w("analyze", analysis.analyze))
-    p.set(analysis, "candidate_plans", w("candidate_plans", analysis.candidate_plans))
-    p.set(factory.Plan, "apply", w("Plan.apply", factory.Plan.apply))
-    p.set(factory.Plan, "undo", w("Plan.undo", factory.Plan.undo))
-    for cls in factory.CODECS.values():
-        for meth in ("encode", "decode"):
-            if meth in cls.__dict__:
-                p.set(cls, meth, w("%s.%s" % (cls.__name__, meth), cls.__dict__[meth]))
-    for cls in factory.TRANSFORMS.values():
-        for meth in ("forward", "inverse"):
-            if meth in cls.__dict__:
-                p.set(cls, meth, w("%s.%s" % (cls.__name__, meth), cls.__dict__[meth]))
+    patcher.set(encode_mod, "choose_plan", wrap("choose_plan", encode_mod.choose_plan))
+    patcher.set(encode_mod, "pack", wrap("pack", encode_mod.pack))
+    patcher.set(encode_mod, "fallback_plan", wrap("fallback_plan", encode_mod.fallback_plan))
+    patcher.set(decode_mod, "unpack", wrap("unpack", decode_mod.unpack))
+    patcher.set(analysis, "analyze", wrap("analyze", analysis.analyze))
+    patcher.set(analysis, "candidate_plans", wrap("candidate_plans", analysis.candidate_plans))
+    patcher.set(factory.Plan, "apply", wrap("Plan.apply", factory.Plan.apply))
+    patcher.set(factory.Plan, "undo", wrap("Plan.undo", factory.Plan.undo))
+    methods = [(cls, "encode") for cls in factory.CODECS.values()]
+    methods += [(cls, "decode") for cls in factory.CODECS.values()]
+    methods += [(cls, "forward") for cls in factory.TRANSFORMS.values()]
+    methods += [(cls, "inverse") for cls in factory.TRANSFORMS.values()]
+    for cls, method in methods:
+        if method in cls.__dict__:  # inherited methods are timed on the parent
+            label = "%s.%s" % (cls.__name__, method)
+            patcher.set(cls, method, wrap(label, cls.__dict__[method]))
     if fine:
         # The context hashes are inlined into the generated kernel, so the
         # finest separate stage left is building (generating + compiling) it.
-        p.set(cm_codec, "build_kernel", w("build_kernel", cm_codec.build_kernel))
-        p.set(tree_cm, "build_tree_kernel",
-              w("build_tree_kernel", tree_cm.build_tree_kernel))
-    return p
+        patcher.set(cm_codec, "build_kernel", wrap("build_kernel", cm_codec.build_kernel))
+        patcher.set(tree_cm, "build_tree_kernel",
+              wrap("build_tree_kernel", tree_cm.build_tree_kernel))
+    return patcher
 
 
 def profile_file(data, name="", repeat=1, fine=False):
     """Time encode/decode of ``data`` and break the time down by stage."""
-    enc_s = dec_s = float("inf")
-    enc = b""
+    encode_seconds = decode_seconds = float("inf")
+    encoded = b""
     ok = True
     for _ in range(max(1, repeat)):
-        t0 = clock()
-        enc = encode_mod.encode(data)
-        t1 = clock()
-        out = decode_mod.decode(enc)
-        t2 = clock()
+        start = clock()
+        encoded = encode_mod.encode(data)
+        encoded_at = clock()
+        out = decode_mod.decode(encoded)
+        decoded_at = clock()
         ok = ok and out == data
-        enc_s = min(enc_s, t1 - t0)
-        dec_s = min(dec_s, t2 - t1)
+        encode_seconds = min(encode_seconds, encoded_at - start)
+        decode_seconds = min(decode_seconds, decoded_at - encoded_at)
 
-    enc_tree, dec_tree = StageTree(), StageTree()
+    encode_tree, decode_tree = StageTree(), StageTree()
     log = []
-    patcher = _instrument(enc_tree, fine)
+    patcher = _instrument(encode_tree, fine)
     try:
-        enc2 = encode_mod.encode(data, log=log.append)
+        instrumented = encode_mod.encode(data, log=log.append)
     finally:
         patcher.restore()
-    patcher = _instrument(dec_tree, fine)
+    patcher = _instrument(decode_tree, fine)
     try:
-        ok = ok and decode_mod.decode(enc2) == data and enc2 == enc
+        ok = ok and decode_mod.decode(instrumented) == data and instrumented == encoded
     finally:
         patcher.restore()
-    return FileProfile(name, len(data), len(enc), ok, enc_s, dec_s, enc_tree, dec_tree, log)
+    return FileProfile(name, len(data), len(encoded), ok, encode_seconds, decode_seconds,
+                       encode_tree, decode_tree, log)
