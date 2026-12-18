@@ -34,6 +34,7 @@ from presets import PRESET_BLOBS  # noqa: E402
 # ---- Functions ---- #
 
 def encode(data, log=None):
+    """Compress ``data``. ``log``, if given, is called with progress lines."""
     data = bytes(data)
     if not data:
         return b""
@@ -43,8 +44,8 @@ def encode(data, log=None):
     body = data[HEADER_LEN:] if diffs is not None else data
     plan = choose_plan(body, log=log)
     encoded = pack(plan, len(data), plan.apply(body), diffs, PRESET_BLOBS)
-    raw = fallback_plan()
-    stored = pack(raw, len(data), raw.apply(data))
+    raw_plan = fallback_plan()
+    stored = pack(raw_plan, len(data), raw_plan.apply(data))
     if len(stored) <= len(encoded):
         if log:
             log("stored raw (plan gave %d bytes)" % len(encoded))
