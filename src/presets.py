@@ -20,10 +20,10 @@ Description:
       image  image_plan2: previous two pixels, the pixel above, the
              gradient predictor W+N-NW, the coarse (left, above) pair and
              the left pixel, plus an order-1 APM.
-      jpeg   jpeg_plan2: DCT coefficient model version 2.
-    text_plan, words_plan, image_plan and jpeg_plan are no longer chosen by
-    the analyzer; they stay only because their presets are part of the
-    format.
+      jpeg   jpeg_plan3: DCT coefficient model version 3.
+    text_plan, words_plan, image_plan, jpeg_plan and jpeg_plan2 are no
+    longer chosen by the analyzer; they stay only because their presets are
+    part of the format.
 """
 
 # ---- Imports ---- #
@@ -31,7 +31,7 @@ Description:
 from cm_codec import (BYTE, GRAD, MATCH, MEAN, ORDER, POS, QBYTE, TICK, WORD,
                       ContextMixCodec)
 from factory import Plan, plan_bytes
-from jpeg_codec import JpegCodec, JpegCodec2
+from jpeg_codec import JpegCodec, JpegCodec2, JpegCodec3
 from tiff_transform import TiffOffsetsTransform
 from tree_cm import INDIRECT, PRIMER_FAST, TreeContextMixCodec
 
@@ -133,8 +133,14 @@ def jpeg_plan2(start, tiff):
     return Plan(JpegCodec2(plan.codec.inner), plan.transforms, name="jpeg")
 
 
+def jpeg_plan3(start, tiff):
+    # jpeg_plan with coefficient model version 3 (JpegCodec3).
+    plan = jpeg_plan(start, tiff)
+    return Plan(JpegCodec3(plan.codec.inner), plan.transforms, name="jpeg")
+
+
 PRESET_PLANS = [text_plan(), words_plan(2), image_plan(512), jpeg_plan(0, True),
                 tree_text_plan(2), tree_text_plan(0), tree_words_plan(2),
                 tree_text_plan(3 | PRIMER_FAST), image_plan2(512), tree_tick_plan(48),
-                jpeg_plan2(0, True)]
+                jpeg_plan2(0, True), jpeg_plan3(0, True)]
 PRESET_BLOBS = [plan_bytes(plan) for plan in PRESET_PLANS]

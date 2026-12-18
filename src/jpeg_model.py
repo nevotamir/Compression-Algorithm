@@ -85,6 +85,9 @@ _TABLE_SIZES = (
     # model version 2 only:
     ("size_by_count", 2 * 64 * 64 * 11), ("sign_by_neighbours", 2 * 64 * 9),
     ("sign_by_in_block", 2 * 64 * 9),
+    # model version 3 only:
+    ("zero_by_remaining", 2 * 64 * 50), ("edge_size_by_position", 2 * 2 * 8 * 11),
+    ("edge_mantissa_by_position", 2 * 2 * 8 * 12 * 12),
 )
 TABLE_OFFSETS = {}
 TABLE_SIZE = 0
@@ -97,7 +100,10 @@ _WEIGHT_SET_COUNTS = (("count", 64), ("zero", 8), ("size", 2 * 11), ("mantissa",
                       ("edge_count", 8), ("edge_zero", 4), ("edge_size", 2 * 11),
                       ("dc_size", 21),
                       # model version 2 only:
-                      ("size_v2", 2 * 11 * 4 // 3 + 1), ("sign_v2", 2 * 64))
+                      ("size_v2", 2 * 11 * 4 // 3 + 1), ("sign_v2", 2 * 64),
+                      # model version 3 only:
+                      ("zero_v3", 2 * 8 * 4 * 4 // 3 + 1), ("edge_size_v3", 2 * 2 * 11),
+                      ("edge_mantissa_v3", 2 * 2 * 12))
 WEIGHT_OFFSETS = {}
 WEIGHT_SETS = 0
 for _name, _size in _WEIGHT_SET_COUNTS:
@@ -334,7 +340,14 @@ def code_scan(coder, info, blocks, version=1):
     context (position, non-zero count of the block) to the magnitude size
     and two contexts (signs of the same coefficient in the blocks above and
     to the left; signs of the coefficients above and left in this block) to
-    the sign of interior coefficients.
+    the sign of interior coefficients. Version 3 adds, on top of version 2,
+    an input (position, exact number of non-zeros still to come) to the
+    interior zero flag, with mixer weights chosen by (component class, row
+    of eight zigzag positions, remaining non-zeros), and an input that knows
+    only the position along the edge (top row / left column separately) to
+    the size and the mantissa bits of edge coefficients. These sharpen the
+    position statistics, which on a texture-like image carry more than the
+    neighbouring blocks do.
 
     In the comments below, "size" is the bit length of a magnitude and
     "cls" (0 for the first component, 1 for the others) keeps separate
@@ -368,6 +381,9 @@ def code_scan(coder, info, blocks, version=1):
     size_by_count = tables["size_by_count"]
     sign_by_neighbours = tables["sign_by_neighbours"]
     sign_by_in_block = tables["sign_by_in_block"]
+    zero_by_remaining = tables["zero_by_remaining"]
+    edge_size_by_position = tables["edge_size_by_position"]
+    edge_mantissa_by_position = tables["edge_mantissa_by_position"]
     weight_sets = WEIGHT_OFFSETS
     count_weights = weight_sets["count"]
     zero_weights = weight_sets["zero"]
@@ -379,12 +395,16 @@ def code_scan(coder, info, blocks, version=1):
     dc_size_weights = weight_sets["dc_size"]
     size_v2_weights = weight_sets["size_v2"]
     sign_v2_weights = weight_sets["sign_v2"]
+    zero_v3_weights = weight_sets["zero_v3"]
+    edge_size_v3_weights = weight_sets["edge_size_v3"]
+    edge_mantissa_v3_weights = weight_sets["edge_mantissa_v3"]
     code1 = coder.code1
     code2 = coder.code2
     code3 = coder.code3
     code4 = coder.code4
     decoding = coder.decoding
     version2 = version >= 2
+    version3 = version >= 3
 
     layout = info.block_layout()
     blocks_per_mcu = len(layout)
@@ -471,7 +491,18 @@ def code_scan(coder, info, blocks, version=1):
             above7 = above_magnitude if above_magnitude < 7 else 7
             left7 = left_magnitude if left_magnitude < 7 else 7
             value = block[natural]
-            if not code3(zero_by_neighbours
+            if version3:
+                if not code4(zero_by_neighbours
+                             + ((cls * 64 + k) * 8 + (remaining if remaining < 7 else 7)) * 10
+                             + neighbour_bucket,
+                             zero_by_in_block + ((cls * 64 + k) * 16 + in_block) * 4 + remaining3,
+                             zero_by_neighbour_sizes
+                             + ((cls * 24 + position_bucket) * 8 + above7) * 8 + left7,
+                             zero_by_remaining + (cls * 64 + k) * 50 + remaining,
+                             zero_v3_weights + ((cls * 8 + (k >> 3)) * 4 + remaining3) * 4,
+                             1 if value else 0):
+                    continue
+            elif not code3(zero_by_neighbours
                          + ((cls * 64 + k) * 8 + (remaining if remaining < 7 else 7)) * 10
                          + neighbour_bucket,
                          zero_by_in_block + ((cls * 64 + k) * 16 + in_block) * 4 + remaining3,
@@ -614,21 +645,38 @@ def code_scan(coder, info, blocks, version=1):
                                + ((cls * 8 + u) * 16
                                   + (neighbour_magnitude if neighbour_magnitude < 15 else 15)) * 11)
                 coded_size = 1
-                while coded_size < 10:
-                    if not code2(size_index0 + coded_size, size_index1 + coded_size,
-                                 edge_size_weights + (cls * 11 + coded_size) * 3,
-                                 1 if coded_size < size else 0):
-                        break
-                    coded_size += 1
+                if version3:
+                    size_index2 = edge_size_by_position + (edge_cls * 8 + u) * 11
+                    while coded_size < 10:
+                        if not code3(size_index0 + coded_size, size_index1 + coded_size,
+                                     size_index2 + coded_size,
+                                     edge_size_v3_weights + (edge_cls * 11 + coded_size) * 3,
+                                     1 if coded_size < size else 0):
+                            break
+                        coded_size += 1
+                else:
+                    while coded_size < 10:
+                        if not code2(size_index0 + coded_size, size_index1 + coded_size,
+                                     edge_size_weights + (cls * 11 + coded_size) * 3,
+                                     1 if coded_size < size else 0):
+                            break
+                        coded_size += 1
                 size = coded_size
                 magnitude_bits = abs(value)
                 magnitude = 1
                 for shift in range(size - 2, -1, -1):
                     bit_context = shift if shift >= size - 4 else 11
-                    magnitude = (magnitude << 1) | code1(
-                        edge_mantissa + ((cls * 12 + size) * 12 + bit_context) * 9
-                        + (prediction_bucket if shift == size - 2 else 0),
-                        (magnitude_bits >> shift) & 1)
+                    index0 = (edge_mantissa + ((cls * 12 + size) * 12 + bit_context) * 9
+                              + (prediction_bucket if shift == size - 2 else 0))
+                    if version3:
+                        bit = code2(index0,
+                                    edge_mantissa_by_position
+                                    + ((edge_cls * 8 + u) * 12 + size) * 12 + bit_context,
+                                    edge_mantissa_v3_weights + (edge_cls * 12 + size) * 3,
+                                    (magnitude_bits >> shift) & 1)
+                    else:
+                        bit = code1(index0, (magnitude_bits >> shift) & 1)
+                    magnitude = (magnitude << 1) | bit
                 predicted_sign = 0 if numerator > 0 else (1 if numerator < 0 else 2)
                 if code1(edge_sign + ((cls * 3 + predicted_sign) * 9 + prediction_bucket) * 5
                          + (size if size < 4 else 4), 1 if value < 0 else 0):

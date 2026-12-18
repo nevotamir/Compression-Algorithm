@@ -28,7 +28,7 @@ from operator import sub
 
 from cm_codec import ORDER, POS, ContextMixCodec
 from factory import Plan
-from presets import image_plan2, jpeg_plan2, tree_text_plan, tree_tick_plan, tree_words_plan
+from presets import image_plan2, jpeg_plan3, tree_text_plan, tree_tick_plan, tree_words_plan
 from raw_codec import RawCodec
 from transforms import DeltaTransform, LaneSplitTransform
 from tree_cm import PRIMER_FAST
@@ -270,7 +270,7 @@ def candidate_plans(profile):
     if profile.kind == "image8":
         return [image_plan2(profile.width)]
     if profile.kind == "jpeg":
-        return [jpeg_plan2(start, profile.tiff)]
+        return [jpeg_plan3(start, profile.tiff)]
     if profile.kind == "random":
         # Already-compressed data: keep the model cheap, raw fallback guards it.
         return [Plan(ContextMixCodec([[(ORDER, 1)], [(ORDER, 2)]]), name="binary-light")]
