@@ -153,7 +153,7 @@ class JpegCodec2(JpegCodec):
 class JpegCodec3(JpegCodec):
     """Same container, coefficient model version 3 (sharper position
     statistics for the interior zero flags and the edge sizes and mantissas;
-    about 3% slower than version 2)."""
+    about 8% slower than version 2)."""
     codec_id = 5
     model_version = 3
 
