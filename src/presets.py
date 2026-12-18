@@ -8,43 +8,42 @@ Description:
 
     A plan's parameters (codec id, table size, context list, ...) take about
     30 bytes in the header. Plans in PRESET_PLANS are instead written as one
-    byte, their number in the list (see factory.pack). The encoder and the
-    decoder ship together, so the list may change between versions, but both
-    sides must always use the same list.
+    byte, their number in the list (see factory.pack). The list is part of
+    the format: append new presets at the end, never reorder or edit them.
 
-    Context choices (each context costs ~0.2 s per direction on 64 KB). The
-    sets below were picked by a greedy search on the course samples: try
-    every candidate context, keep the one that gives the smallest output,
-    repeat.
-      text   orders 1, 2, 4 (previous bytes), the current word, and a match
-             model that predicts the byte that followed the last occurrence
-             of the previous 5 bytes (long repeats such as wiki markup).
-             The mixer keeps a weight set per match length, and counters
-             learn fast (rate 1/(0.6 n + 1.1)): in text a context that has
-             been seen once or twice usually repeats.
-      words  16-bit records: the position in the record alone (an order-0
-             model per byte lane) and with the byte before; an APM refines
-             the result. The sample is close to independent values around a
-             slowly moving level, so more history only dilutes the counts.
-      image  the pair (left, upper) quantized to 64 levels each, the two
-             previous bytes, the gradient predictor W+N-NW (64 levels), and
-             the linear extrapolations 2W-WW and 2N-NN (32 levels each); an
-             APM with the previous pixel as context refines the result.
+    Plans in use (analysis.candidate_plans):
+      text   tree_text_plan: Huffman-tree codec with orders 1-4, the current
+             word, a direct match model and, for English, the wiki primer.
+      words  tree_words_plan / tree_tick_plan: 16-bit records with the
+             position in the record, the previous record and the local
+             level; tree_tick_plan adds the clock-grid drift (TICK atom).
+      image  image_plan3: the coarse (left, above) pair, the previous two
+             pixels, the gradient predictor W+N-NW (64 levels) and the
+             linear extrapolations 2W-WW and 2N-NN (32 levels each), plus an
+             order-1 APM; found by a greedy search on Samp4.
+      jpeg   jpeg_plan4: DCT coefficient model version 3, TIFF byte-count
+             table coded as numbers.
+    text_plan, words_plan, image_plan, image_plan2 and jpeg_plan to
+    jpeg_plan3 are no
+    longer chosen by the analyzer; they stay only because their presets are
+    part of the format.
 """
 
 # ---- Imports ---- #
 
-from cm_codec import (BYTE, EXTRAP, GRADQ, MATCH, ORDER, POS, QBYTE, SEL_MATCH,
+from cm_codec import (BYTE, EXTRAP, GRAD, GRADQ, MATCH, MEAN, ORDER, POS, QBYTE, TICK,
                       WORD, ContextMixCodec)
 from factory import Plan, plan_bytes
-from jpeg_codec import JpegCodec
+from jpeg_codec import JpegCodec, JpegCodec2, JpegCodec3, JpegCodec3Counts
 from tiff_transform import TiffOffsetsTransform
+from tree_cm import INDIRECT, PRIMER_FAST, TreeContextMixCodec
 
 
 # ---- Constants ---- #
 
 APM_ORDER0 = 7       # APM with learning rate 1/128, partial byte as context
-APM_ORDER1 = 6 + 16  # learning rate 1/64, plus the previous byte as context
+APM_ORDER1 = 7 + 16  # same, plus the previous byte as context
+APM_ORDER1_FAST = 6 + 16  # learning rate 1/64, previous byte as context
 
 
 # ---- Classes ---- #
@@ -53,31 +52,119 @@ APM_ORDER1 = 6 + 16  # learning rate 1/64, plus the previous byte as context
 # ---- Functions ---- #
 
 def text_plan():
+    # Retired: kept for preset 0.
     return Plan(ContextMixCodec([[(ORDER, 1)], [(ORDER, 2)], [(ORDER, 4)],
-                                 [(WORD, 0)], [(MATCH, 5)]], limit=20, lr=6,
-                                sel=(SEL_MATCH, 5), rate=(6, 11)), name="text")
+                                 [(WORD, 0)], [(MATCH, 5)]], learning_rate=9), name="text")
 
 
-def words_plan(w):
-    return Plan(ContextMixCodec([[(POS, w), (BYTE, 1)], [(POS, w)]], apm=APM_ORDER0),
+def tree_text_plan(primer=2):
+    # Text through the Huffman-tree codec: orders 1-3 as adaptive counters,
+    # order 4 and the current word as bit histories (indirect), a direct
+    # match model (repeats of >= 5 bytes), a second mixer weight set chosen
+    # by the previous byte, and (for English) the built-in wiki primer.
+    modes = (INDIRECT << 6) | (INDIRECT << 8)
+    return Plan(TreeContextMixCodec([[(ORDER, 1)], [(ORDER, 2)], [(ORDER, 3)],
+                                     [(ORDER, 4)], [(WORD, 0)]],
+                                    learning_rate=5, apm_rate=0, match_min_length=5,
+                                    primer=primer, previous_byte_mixer=1, context_modes=modes,
+                                    skip_threshold=60),
+                name="text-tree")
+
+
+def tree_words_plan(width):
+    # 16-bit records through the Huffman-tree codec: same contexts as
+    # words_plan, plus a mixer weight set chosen by the previous byte and
+    # faster-adapting counters (limit 15). About 30% faster than words_plan.
+    return Plan(TreeContextMixCodec([[(POS, width), (BYTE, 1)], [(POS, width), (ORDER, width)],
+                                     [(POS, width), (MEAN, width + (32 << 8))]],
+                                    counter_limits=15, learning_rate=6, apm_rate=7,
+                                    previous_byte_mixer=1),
+                name="words-tree")
+
+
+def tree_tick_plan(period):
+    # Big-endian 16-bit values that sit near multiples of `period` (event
+    # times on a clock grid): tree_words_plan(2) plus a context made of the
+    # recent drift of the values around the grid (TICK atom) and the
+    # previous byte.
+    return Plan(TreeContextMixCodec([[(POS, 2), (BYTE, 1)], [(POS, 2), (ORDER, 2)],
+                                     [(POS, 2), (MEAN, 2 + (32 << 8))],
+                                     [(POS, 2), (TICK, period | (32 << 6) | (1 << 12)),
+                                      (BYTE, 1)]],
+                                    counter_limits=15, learning_rate=6, apm_rate=7,
+                                    previous_byte_mixer=1),
+                name="words-tick")
+
+
+def words_plan(width):
+    # Retired: kept for preset 1.
+    return Plan(ContextMixCodec([[(POS, width), (BYTE, 1)], [(POS, width), (ORDER, width)],
+                                 [(POS, width), (MEAN, width + (32 << 8))]], apm=APM_ORDER0),
                 name="words")
 
 
-def image_plan(w):
-    return Plan(ContextMixCodec([[(QBYTE, 8 + 2), (QBYTE, w * 8 + 2)], [(ORDER, 2)],
-                                 [(GRADQ, w * 8 + 2)], [(EXTRAP, 8 + 3), (EXTRAP, w * 8 + 3)]],
-                                limit=63, apm=APM_ORDER1, rate=(10, 20)),
+def image_plan(width):
+    # Retired: kept for preset 2.
+    return Plan(ContextMixCodec([[(BYTE, 1)], [(BYTE, width)], [(GRAD, width)],
+                                 [(QBYTE, 8 + 2), (QBYTE, width * 8 + 2)]], apm=APM_ORDER1),
                 name="image")
 
 
-def jpeg_plan(h, tiff):
+def image_plan2(width):
+    # 8-bit image: the previous two pixels (ORDER 2) as one context, which
+    # also catches horizontal texture, the pixel above, the gradient
+    # predictor, the coarse (left, above) pair and the left pixel alone;
+    # slower-settling counters (limit 62).
+    return Plan(ContextMixCodec([[(ORDER, 2)], [(BYTE, width)], [(GRAD, width)],
+                                 [(QBYTE, 8 + 2), (QBYTE, width * 8 + 2)], [(BYTE, 1)]],
+                                counter_limit=62, apm=APM_ORDER1),
+                name="image")
+
+
+def image_plan3(width):
+    # 8-bit image, 4 contexts (faster than image_plan2 and smaller on Samp4):
+    # the coarse (left, above) pair, the previous two pixels, the coarse
+    # gradient predictor and the coarse linear extrapolations from the left
+    # and from above; slow-settling counters (limit 63, rate 1/(n + 2)).
+    return Plan(ContextMixCodec([[(QBYTE, 8 + 2), (QBYTE, width * 8 + 2)], [(ORDER, 2)],
+                                 [(GRADQ, width * 8 + 2)],
+                                 [(EXTRAP, 8 + 3), (EXTRAP, width * 8 + 3)]],
+                                counter_limit=63, apm=APM_ORDER1_FAST, counter_rate=(10, 20)),
+                name="image")
+
+
+def jpeg_plan(start, tiff):
+    # Retired (kept for preset 3; jpeg_plan2 builds on it).
     # JPEG recompression: scans are modelled as DCT coefficients, the
     # remaining bytes (TIFF tables, JPEG headers) by a small byte model.
     # The TIFF tile offset table becomes zeros with TiffOffsetsTransform.
     rest = ContextMixCodec([[(ORDER, 2)], [(BYTE, 4)], [(POS, 4), (BYTE, 4)], [(MATCH, 4)]])
-    transforms = [TiffOffsetsTransform(h)] if tiff else []
+    transforms = [TiffOffsetsTransform(start)] if tiff else []
     return Plan(JpegCodec(rest), transforms, name="jpeg")
 
 
-PRESET_PLANS = [text_plan(), words_plan(2), image_plan(512), jpeg_plan(0, True)]
-PRESET_BLOBS = [plan_bytes(p) for p in PRESET_PLANS]
+def jpeg_plan2(start, tiff):
+    # jpeg_plan with coefficient model version 2 (JpegCodec2).
+    plan = jpeg_plan(start, tiff)
+    return Plan(JpegCodec2(plan.codec.inner), plan.transforms, name="jpeg")
+
+
+def jpeg_plan3(start, tiff):
+    # jpeg_plan with coefficient model version 3 (JpegCodec3).
+    plan = jpeg_plan(start, tiff)
+    return Plan(JpegCodec3(plan.codec.inner), plan.transforms, name="jpeg")
+
+
+def jpeg_plan4(start, tiff):
+    # jpeg_plan3 with the TIFF byte-count table coded as numbers
+    # (JpegCodec3Counts).
+    plan = jpeg_plan(start, tiff)
+    return Plan(JpegCodec3Counts(plan.codec.inner), plan.transforms, name="jpeg")
+
+
+PRESET_PLANS = [text_plan(), words_plan(2), image_plan(512), jpeg_plan(0, True),
+                tree_text_plan(2), tree_text_plan(0), tree_words_plan(2),
+                tree_text_plan(3 | PRIMER_FAST), image_plan2(512), tree_tick_plan(48),
+                jpeg_plan2(0, True), jpeg_plan3(0, True),
+                jpeg_plan4(0, True), image_plan3(512)]
+PRESET_BLOBS = [plan_bytes(plan) for plan in PRESET_PLANS]

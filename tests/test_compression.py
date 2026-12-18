@@ -85,10 +85,10 @@ class SampleSavings(unittest.TestCase):
         return self.results[name]
 
     def check(self, path: str):
-        s = self.measure(path)
-        sys.stderr.write("\n" + s.row() + "\n")
-        self.assertTrue(s.ok, "round trip failed")
-        self.assertLessEqual(s.compressed, s.original, "compressed output is larger")
+        savings = self.measure(path)
+        sys.stderr.write("\n" + savings.row() + "\n")
+        self.assertTrue(savings.ok, "round trip failed")
+        self.assertLessEqual(savings.compressed, savings.original, "compressed output is larger")
 
     def test_samp1(self):
         self.check(SAMPLES[0])
@@ -103,10 +103,10 @@ class SampleSavings(unittest.TestCase):
         self.check(SAMPLES[3])
 
     def test_total(self):
-        present = [p for p in SAMPLES if os.path.exists(p)]
+        present = [path for path in SAMPLES if os.path.exists(path)]
         if not present:
             self.skipTest("no samples in data/")
-        total = total_savings([self.measure(p) for p in present])
+        total = total_savings([self.measure(path) for path in present])
         sys.stderr.write("\n" + total.row() + "\n")
         self.assertTrue(total.ok)
         self.assertGreater(total.saved, 0, "no space saved over all samples")
@@ -116,20 +116,20 @@ class SavingsMath(unittest.TestCase):
     """The bookkeeping itself, without the codec."""
 
     def test_numbers(self):
-        s = Savings("x", 1000, 250)
-        self.assertEqual(s.saved, 750)
-        self.assertAlmostEqual(s.percent, 75.0)
-        self.assertIn("75.00%", s.row())
+        savings = Savings("x", 1000, 250)
+        self.assertEqual(savings.saved, 750)
+        self.assertAlmostEqual(savings.percent, 75.0)
+        self.assertIn("75.00%", savings.row())
 
     def test_growth_and_empty(self):
         self.assertEqual(Savings("x", 10, 12).saved, -2)
         self.assertEqual(Savings("x", 0, 1).percent, 0.0)
 
     def test_total(self):
-        t = total_savings([Savings("a", 100, 50), Savings("b", 300, 150, ok=False)])
-        self.assertEqual((t.original, t.compressed, t.saved), (400, 200, 200))
-        self.assertAlmostEqual(t.percent, 50.0)
-        self.assertFalse(t.ok)
+        total = total_savings([Savings("a", 100, 50), Savings("b", 300, 150, ok=False)])
+        self.assertEqual((total.original, total.compressed, total.saved), (400, 200, 200))
+        self.assertAlmostEqual(total.percent, 50.0)
+        self.assertFalse(total.ok)
 
 
 # ---- Functions ---- #
@@ -138,33 +138,33 @@ def measure_file(path: str) -> Savings:
     """Encode and decode one file and return its sizes."""
     with open(path, "rb") as f:
         data = f.read()
-    enc = encode(data)
-    return Savings(os.path.basename(path), len(data), len(enc), decode(enc) == data)
+    encoded = encode(data)
+    return Savings(os.path.basename(path), len(data), len(encoded), decode(encoded) == data)
 
 
 def total_savings(rows: list) -> Savings:
     """Sum of several files' sizes, as one row named TOTAL."""
-    return Savings("TOTAL", sum(r.original for r in rows), sum(r.compressed for r in rows),
-                   all(r.ok for r in rows))
+    return Savings("TOTAL", sum(savings.original for savings in rows),
+                   sum(savings.compressed for savings in rows), all(savings.ok for savings in rows))
 
 
 def format_table(rows: list) -> str:
     """Header, one row per file and a total row."""
     lines = [HEADER, "-" * len(HEADER)]
-    lines += [r.row() + ("" if r.ok else "  ROUND-TRIP FAILED") for r in rows]
+    lines += [savings.row() + ("" if savings.ok else "  ROUND-TRIP FAILED") for savings in rows]
     lines += ["-" * len(HEADER), total_savings(rows).row()]
     return "\n".join(lines)
 
 
 def main(argv):
     """Print the savings table for the samples (or the given files)."""
-    files = argv or [p for p in SAMPLES if os.path.exists(p)]
+    files = argv or [path for path in SAMPLES if os.path.exists(path)]
     if not files:
         print("no sample files found in %s" % DATA_DIR)
         return 1
-    rows = [measure_file(p) for p in files]
+    rows = [measure_file(path) for path in files]
     print(format_table(rows))
-    return 0 if all(r.ok for r in rows) else 1
+    return 0 if all(savings.ok for savings in rows) else 1
 
 
 if __name__ == "__main__":

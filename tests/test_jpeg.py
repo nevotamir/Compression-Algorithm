@@ -22,30 +22,34 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "src"))
 
+from count_table_model import code_counts, new_coder  # noqa: E402
 from decode import decode  # noqa: E402
 from encode import encode  # noqa: E402
 from factory import Plan, pack, unpack  # noqa: E402
-from jpeg_codec import JpegCodec, _find_cuts  # noqa: E402
+from jpeg_codec import (JpegCodec, JpegCodec2, JpegCodec3, JpegCodec3Counts,  # noqa: E402
+                        _find_cuts)
 from jpeg_format import ZIGZAG, huffman_encode, parse_streams, stuff  # noqa: E402
+from rangecoder import BinaryDecoder, BinaryEncoder  # noqa: E402
 from tiff_transform import TiffOffsetsTransform  # noqa: E402
 
 
 # ---- Constants ---- #
 
 DC_SYMBOLS = list(range(12))
-AC_SYMBOLS = [0x00, 0xF0] + [(r << 4) | s for r in range(16) for s in range(1, 11)]
+AC_SYMBOLS = [0x00, 0xF0] + [(run << 4) | size for run in range(16) for size in range(1, 11)]
 SAMPLE3 = os.path.join(ROOT, "data", "Samp3.bin")
 
 
 # ---- Classes ---- #
 
 class JpegRoundTrip(unittest.TestCase):
-    def codec_roundtrip(self, data):
-        plan = Plan(JpegCodec())
-        packed = pack(plan, len(data), plan.apply(data))
-        plan2, n, payload, _ = unpack(packed)
-        self.assertEqual(plan2.undo(payload, n), data)
-        return packed
+    def codec_roundtrip(self, data, codec_classes=(JpegCodec, JpegCodec2, JpegCodec3,
+                                                   JpegCodec3Counts)):
+        for codec_class in codec_classes:
+            plan = Plan(codec_class())
+            packed = pack(plan, len(data), plan.apply(data))
+            decoded_plan, length, payload, _ = unpack(packed)
+            self.assertEqual(decoded_plan.undo(payload, length), data)
 
     def test_synthetic_color(self):
         data = b"prefix bytes" + make_jpeg(48, 40, color=True, seed=1) + b"suffix"
@@ -88,16 +92,54 @@ class JpegRoundTrip(unittest.TestCase):
             self.skipTest("no Samp3.bin in data/")
         with open(SAMPLE3, "rb") as f:
             data = f.read()
-        for cut in (12000, 61500, 61600, len(data) - 1):
-            self.codec_roundtrip(data[:cut])
+        # cuts inside the byte-count table, the JPEG headers and the scans
+        for cut in (1000, 3001, 12000, 61500, 61600, len(data) - 1):
+            self.codec_roundtrip(data[:cut], (JpegCodec3Counts,))
+
+    def test_tiff_with_count_table(self):
+        jpeg = make_jpeg(32, 32, color=True, seed=9)
+        counts = [len(jpeg)] * 3 + [1664] * 5
+        header = bytearray(b"II*\x00" + struct.pack("<I", 8))
+        header += struct.pack("<H", 4)
+        header += struct.pack("<HHII", 256, 3, 1, 64)
+        header += struct.pack("<HHII", 322, 3, 1, 16)
+        header += struct.pack("<HHII", 324, 4, 8, 100)
+        header += struct.pack("<HHII", 325, 4, 8, 132)
+        header += struct.pack("<I", 0)
+        header += bytes(100 - len(header))
+        header += struct.pack("<8I", *[200 + k for k in range(8)])
+        header += struct.pack("<8I", *counts)
+        data = bytes(header) + jpeg
+        for cut in (len(data), 140, 150):
+            self.codec_roundtrip(data[:cut], (JpegCodec3Counts,))
+
+
+class CountTable(unittest.TestCase):
+    def roundtrip(self, values, width):
+        encoder = BinaryEncoder()
+        code_counts(new_coder(encoder=encoder), list(values), width)
+        payload = encoder.finish()
+        decoded = [0] * len(values)
+        code_counts(new_coder(decoder=BinaryDecoder(payload, 0)), decoded, width)
+        self.assertEqual(decoded, values)
+        return len(payload)
+
+    def test_values(self):
+        rng = random.Random(10)
+        self.roundtrip([], 3)
+        self.roundtrip([0, 0, 1, 0xFFFFFFFF, 1 << 31, 5, 5, 5], 1)
+        self.roundtrip([rng.getrandbits(rng.randrange(33)) for _ in range(500)], 7)
+        grid = [50000 + rng.randrange(-2000, 2000) if column < 20 - row else 1664
+                for row in range(20) for column in range(20)]
+        self.assertLess(self.roundtrip(grid, 20), 2 * len(grid))
 
 
 class TiffOffsets(unittest.TestCase):
     def test_tiled_tiff(self):
         counts = [100 + 7 * k for k in range(20)]
         offsets = [400]
-        for c in counts[:-1]:
-            offsets.append(offsets[-1] + c)
+        for count in counts[:-1]:
+            offsets.append(offsets[-1] + count)
         data = bytearray(b"II*\x00" + struct.pack("<I", 8))
         data += struct.pack("<H", 2)
         data += struct.pack("<HHII", 324, 4, 20, 100)
@@ -107,18 +149,18 @@ class TiffOffsets(unittest.TestCase):
         data += struct.pack("<20I", *offsets)
         data += struct.pack("<20I", *counts)
         data += bytes(range(256)) * 3
-        t = TiffOffsetsTransform(0)
-        out = t.forward(bytes(data))
+        transform = TiffOffsetsTransform(0)
+        out = transform.forward(bytes(data))
         self.assertEqual(out[104:180], bytes(76))  # offsets 1.. became 0
-        self.assertEqual(t.inverse(out), bytes(data))
+        self.assertEqual(transform.inverse(out), bytes(data))
         for cut in (8, 30, 102, 150, 190, 230, 300):  # truncated tables
-            t = TiffOffsetsTransform(0)
-            self.assertEqual(t.inverse(t.forward(bytes(data[:cut]))), bytes(data[:cut]))
+            truncated = bytes(data[:cut])
+            self.assertEqual(transform.inverse(transform.forward(truncated)), truncated)
 
     def test_not_tiff(self):
-        t = TiffOffsetsTransform(3)
+        transform = TiffOffsetsTransform(3)
         for data in (b"", b"abc", b"xyzII*\x00\xff\xff\xff\xff", bytes(range(200))):
-            self.assertEqual(t.inverse(t.forward(data)), data)
+            self.assertEqual(transform.inverse(transform.forward(data)), data)
 
 
 # ---- Functions ---- #
@@ -136,32 +178,33 @@ def make_jpeg(width, height, color, seed):
     rng = random.Random(seed)
     dc = HuffTable([0, 0, 0, 12] + [0] * 12, DC_SYMBOLS)
     ac = HuffTable([0] * 7 + [len(AC_SYMBOLS)] + [0] * 8, AC_SYMBOLS)
-    q = [rng.randrange(1, 40) for _ in range(64)]
+    quantization = [rng.randrange(1, 40) for _ in range(64)]
     if color:
         sampling = [(2, 2), (1, 1), (1, 1)]
     else:
         sampling = [(1, 1)]
-    hmax = max(h for h, _ in sampling)
-    vmax = max(v for _, v in sampling)
-    mcu_x = (width + 8 * hmax - 1) // (8 * hmax)
-    mcu_y = (height + 8 * vmax - 1) // (8 * vmax)
-    comps = [(h, v, q, dc, ac) for h, v in sampling]
-    info = ScanInfo(0, 0, comps, mcu_x, mcu_y)
+    max_horizontal = max(h for h, _ in sampling)
+    max_vertical = max(v for _, v in sampling)
+    mcus_per_row = (width + 8 * max_horizontal - 1) // (8 * max_horizontal)
+    mcu_rows = (height + 8 * max_vertical - 1) // (8 * max_vertical)
+    components = [(h, v, quantization, dc, ac) for h, v in sampling]
+    info = ScanInfo(0, 0, components, mcus_per_row, mcu_rows)
     blocks = []
-    for _ in range(mcu_x * mcu_y * len(info.block_layout())):
-        blk = [0] * 64
-        blk[0] = rng.randrange(-300, 300)
+    for _ in range(mcus_per_row * mcu_rows * len(info.block_layout())):
+        block = [0] * 64
+        block[0] = rng.randrange(-300, 300)
         for k in range(1, 64):
             if rng.random() < 0.6 / k ** 0.5:
-                blk[ZIGZAG[k]] = rng.choice((-1, 1)) * rng.randrange(1, 60 // k + 2)
-        blocks.append(blk)
+                block[ZIGZAG[k]] = rng.choice((-1, 1)) * rng.randrange(1, 60 // k + 2)
+        blocks.append(block)
     coded, nbits = huffman_encode(blocks, info)
     pad = (-nbits) & 7
     value = (int.from_bytes(coded, "big") >> (len(coded) * 8 - nbits) << pad) | ((1 << pad) - 1)
     scan = stuff(value.to_bytes((nbits + pad) >> 3, "big"))
 
     out = bytearray(b"\xff\xd8")
-    out += b"\xff\xdb" + struct.pack(">H", 67) + b"\x00" + bytes(q[ZIGZAG[k]] for k in range(64))
+    zigzag_quantization = bytes(quantization[ZIGZAG[k]] for k in range(64))
+    out += b"\xff\xdb" + struct.pack(">H", 67) + b"\x00" + zigzag_quantization
     sof = struct.pack(">BHHB", 8, height, width, len(sampling))
     for i, (h, v) in enumerate(sampling):
         sof += bytes([i + 1, (h << 4) | v, 0])

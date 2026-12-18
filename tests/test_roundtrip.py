@@ -41,9 +41,9 @@ SAMPLES = ["Samp%d.bin" % i for i in range(1, 5)]
 
 class EdgeCases(unittest.TestCase):
     def check(self, data):
-        enc = encode(data)
-        self.assertEqual(decode(enc), data)
-        return enc
+        encoded = encode(data)
+        self.assertEqual(decode(encoded), data)
+        return encoded
 
     def test_empty(self):
         self.assertEqual(self.check(b""), b"")
@@ -53,19 +53,19 @@ class EdgeCases(unittest.TestCase):
             self.check(data)
 
     def test_constant(self):
-        enc = self.check(b"\x00" * 5000)
-        self.assertLess(len(enc), 50)
+        encoded = self.check(b"\x00" * 5000)
+        self.assertLess(len(encoded), 50)
 
     def test_random_is_not_expanded_much(self):
         rng = random.Random(1)
         data = bytes(rng.getrandbits(8) for _ in range(3000))
-        enc = self.check(data)
-        self.assertLessEqual(len(enc), len(data) + 8)
+        encoded = self.check(data)
+        self.assertLessEqual(len(encoded), len(data) + 8)
 
     def test_random_lengths(self):
         rng = random.Random(2)
-        for n in (1, 2, 3, 7, 100, 1000):
-            data = bytes(rng.choice(b"abcab\x00\x01") for _ in range(n))
+        for length in (1, 2, 3, 7, 100, 1000):
+            data = bytes(rng.choice(b"abcab\x00\x01") for _ in range(length))
             self.check(data)
 
 
@@ -77,12 +77,12 @@ class MatWrapper(unittest.TestCase):
         rng = random.Random(8)
         for body_len in (0, 1, 5, 300, 4000):
             body = bytes(rng.choice(b"the cat sat ") for _ in range(body_len))
-            head = template(body_len)
-            head[63:70] = b"9 10:11"  # a different timestamp
-            data = bytes(head) + body
+            header = template(body_len)
+            header[63:70] = b"9 10:11"  # a different timestamp
+            data = bytes(header) + body
             self.assertIsNotNone(find_diffs(data))
-            enc = encode(data)
-            self.assertEqual(decode(enc), data)
+            encoded = encode(data)
+            self.assertEqual(decode(encoded), data)
 
     def test_not_wrapped(self):
         data = b"MATLAB 5.0 MAT-file" + bytes(range(256)) * 2
@@ -108,60 +108,62 @@ class SyntheticKinds(unittest.TestCase):
 
     def test_words16(self):
         rng = random.Random(4)
-        data = b"".join((48 * rng.randrange(5) + rng.randrange(-3, 4)).to_bytes(2, "big", signed=True)
-                        for _ in range(3000))
+        data = b"".join((48 * rng.randrange(5) + rng.randrange(-3, 4))
+                        .to_bytes(2, "big", signed=True) for _ in range(3000))
         self.roundtrip(data, "words")
 
     def test_image(self):
         rng = random.Random(5)
-        w = 128
-        img = bytearray()
+        width = 128
+        image = bytearray()
         for y in range(40):
-            for x in range(w):
-                img.append((x * 2 + y * 3 + rng.randrange(-4, 5)) & 0xFF)
-        self.roundtrip(bytes(img), "image8")
+            for x in range(width):
+                image.append((x * 2 + y * 3 + rng.randrange(-4, 5)) & 0xFF)
+        self.roundtrip(bytes(image), "image8")
 
 
 class Components(unittest.TestCase):
     def test_transforms_invert(self):
         rng = random.Random(6)
         data = bytes(rng.getrandbits(8) for _ in range(1001))
-        for t in (DeltaTransform(1), DeltaTransform(7, 10), DeltaTransform(5000),
-                  LaneSplitTransform(2), LaneSplitTransform(4, 3), LaneSplitTransform(3, 2000)):
-            out = t.forward(data)
+        for transform in (DeltaTransform(1), DeltaTransform(7, 10), DeltaTransform(5000),
+                          LaneSplitTransform(2), LaneSplitTransform(4, 3),
+                          LaneSplitTransform(3, 2000)):
+            out = transform.forward(data)
             self.assertEqual(len(out), len(data))
-            self.assertEqual(t.inverse(out), data, repr(t))
+            self.assertEqual(transform.inverse(out), data, repr(transform))
 
     def test_every_atom_and_header(self):
         rng = random.Random(7)
         data = bytes(rng.choice(b"\x00\x10\x11abc") for _ in range(2500))
-        ctxs = [[], [(ORDER, 2)], [(ORDER, 9)], [(BYTE, 3)], [(POS, 4), (BYTE, 1)],
-                [(WORD, 0)], [(GRAD, 50)], [(AVG, 50)], [(MATCH, 4)], [(QBYTE, 8 + 3)],
-                [(MEAN, 2 + (8 << 8))]]
-        plan = Plan(ContextMixCodec(ctxs, table_bits=16, limit=10, lr=3, apm=6 + 16),
+        contexts = [[], [(ORDER, 2)], [(ORDER, 9)], [(BYTE, 3)], [(POS, 4), (BYTE, 1)],
+                    [(WORD, 0)], [(GRAD, 50)], [(AVG, 50)], [(MATCH, 4)], [(QBYTE, 8 + 3)],
+                    [(MEAN, 2 + (8 << 8))]]
+        plan = Plan(ContextMixCodec(contexts, table_bits=16, counter_limit=10, learning_rate=3,
+                                    apm=6 + 16),
                     [DeltaTransform(2, 5), LaneSplitTransform(2, 1)])
         packed = pack(plan, len(data), plan.apply(data))
-        plan2, n, payload, _ = unpack(packed)
-        self.assertEqual(n, len(data))
-        self.assertEqual(plan2.codec.contexts, plan.codec.contexts)
-        self.assertEqual(plan2.codec.apm, plan.codec.apm)
-        self.assertEqual(plan2.undo(payload, n), data)
+        decoded_plan, length, payload, _ = unpack(packed)
+        self.assertEqual(length, len(data))
+        self.assertEqual(decoded_plan.codec.contexts, plan.codec.contexts)
+        self.assertEqual(decoded_plan.codec.apm, plan.codec.apm)
+        self.assertEqual(decoded_plan.undo(payload, length), data)
 
     def test_presets_are_one_byte(self):
-        for k, plan in enumerate(PRESET_PLANS):
+        for index, plan in enumerate(PRESET_PLANS):
             packed = pack(plan, 10, b"", None, PRESET_BLOBS)
             self.assertEqual(len(packed), 2)
-            plan2, n, _, _ = unpack(packed, PRESET_BLOBS)
-            self.assertEqual(plan_bytes(plan2), PRESET_BLOBS[k])
+            decoded_plan, length, _, _ = unpack(packed, PRESET_BLOBS)
+            self.assertEqual(plan_bytes(decoded_plan), PRESET_BLOBS[index])
 
     def test_fresh_process_decode(self):
         """The decoder must work from the bytes alone, in a new process."""
         data = b"fresh process " * 200
-        enc = encode(data)
+        encoded = encode(data)
         code = ("import sys; sys.path.insert(0, %r); from decode import decode; "
                 "sys.stdout.buffer.write(decode(sys.stdin.buffer.read()))"
                 % os.path.join(ROOT, "src"))
-        out = subprocess.run([sys.executable, "-c", code], input=enc,
+        out = subprocess.run([sys.executable, "-c", code], input=encoded,
                              stdout=subprocess.PIPE, check=True).stdout
         self.assertEqual(out, data)
 
@@ -182,15 +184,15 @@ class PlanChoice(unittest.TestCase):
 
 class Samples(unittest.TestCase):
     def test_samples(self):
-        found = [s for s in SAMPLES if os.path.exists(os.path.join(DATA_DIR, s))]
+        found = [name for name in SAMPLES if os.path.exists(os.path.join(DATA_DIR, name))]
         if not found:
             self.skipTest("no samples in data/")
         for name in found:
             with open(os.path.join(DATA_DIR, name), "rb") as f:
                 data = f.read()
-            enc = encode(data)
-            self.assertEqual(decode(enc), data, name)
-            self.assertLess(len(enc), len(data), name)
+            encoded = encode(data)
+            self.assertEqual(decode(encoded), data, name)
+            self.assertLess(len(encoded), len(data), name)
 
 
 # ---- Functions ---- #

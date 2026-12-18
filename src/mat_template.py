@@ -52,10 +52,10 @@ _LENGTH_FIELDS = ((132, 56), (164, 0), (188, 0))
 
 def template(body_len):
     """The expected 192-byte header for a body of ``body_len`` bytes."""
-    head = bytearray(_TEXT + _TAIL)
-    for off, extra in _LENGTH_FIELDS:
-        struct.pack_into("<I", head, off, (body_len + extra) & 0xFFFFFFFF)
-    return head
+    header = bytearray(_TEXT + _TAIL)
+    for offset, extra in _LENGTH_FIELDS:
+        struct.pack_into("<I", header, offset, (body_len + extra) & 0xFFFFFFFF)
+    return header
 
 
 def find_diffs(data):
@@ -63,20 +63,22 @@ def find_diffs(data):
     template, or None if ``data`` does not look like the wrapper."""
     if len(data) < HEADER_LEN:
         return None
-    ref = template(len(data) - HEADER_LEN)
-    diffs = [(i, data[i]) for i in range(HEADER_LEN) if data[i] != ref[i]]
+    expected = template(len(data) - HEADER_LEN)
+    diffs = [(i, data[i]) for i in range(HEADER_LEN) if data[i] != expected[i]]
     return diffs if len(diffs) <= MAX_DIFFS else None
 
 
 def restore(diffs, body):
     """Rebuild the full input from the header differences and the body."""
-    head = template(len(body))
+    header = template(len(body))
     for pos, value in diffs:
-        head[pos] = value
-    return bytes(head) + bytes(body)
+        header[pos] = value
+    return bytes(header) + bytes(body)
 
 
 def write_diffs(out, diffs):
+    """Write the differences as a count, then (gap from the previous
+    position, byte) pairs."""
     write_varint(out, len(diffs))
     last = 0
     for pos, value in diffs:
@@ -86,6 +88,7 @@ def write_diffs(out, diffs):
 
 
 def read_diffs(buf, pos):
+    """Inverse of ``write_diffs``. Returns (diffs, pos)."""
     count, pos = read_varint(buf, pos)
     diffs = []
     last = 0

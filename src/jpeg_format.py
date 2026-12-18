@@ -40,20 +40,21 @@ class HuffTable(object):
     """One Huffman table: a 16-bit lookup for decoding, a code map for encoding."""
 
     def __init__(self, counts, symbols):
-        self.lookup = [0] * 65536  # (symbol << 8) | length, 0 = invalid code
-        self.codes = {}            # symbol -> (code, length)
+        # lookup[next 16 bits] = (symbol << 8) | code length, 0 = invalid code
+        self.lookup = [0] * 65536
+        self.codes = {}  # symbol -> (code, length)
         code = 0
-        k = 0
+        symbol_index = 0
         for length in range(1, 17):
             for _ in range(counts[length - 1]):
-                sym = symbols[k]
-                k += 1
+                symbol = symbols[symbol_index]
+                symbol_index += 1
                 if code >= (1 << length):
                     raise ValueError("bad Huffman table")
-                self.codes[sym] = (code, length)
-                base = code << (16 - length)
-                entry = (sym << 8) | length
-                self.lookup[base:base + (1 << (16 - length))] = [entry] * (1 << (16 - length))
+                self.codes[symbol] = (code, length)
+                first = code << (16 - length)
+                span = 1 << (16 - length)  # every 16-bit string starting with the code
+                self.lookup[first:first + span] = [(symbol << 8) | length] * span
                 code += 1
             code <<= 1
 
@@ -61,25 +62,30 @@ class HuffTable(object):
 class ScanInfo(object):
     """Everything needed to decode one scan.
 
-    comps: per scan component (h, v, quant_table_natural, dc_table, ac_table)
-    in scan order; mcu_x, mcu_y: MCUs per row / column; ``start``/``end``: byte
-    range of the entropy-coded data in the parsed buffer."""
+    components: per scan component (h, v, quant_table_natural, dc_table,
+    ac_table) in scan order; mcus_per_row, mcu_rows: size of the MCU grid;
+    ``start``/``end``: byte range of the entropy-coded data in the parsed
+    buffer."""
 
-    def __init__(self, start, end, comps, mcu_x, mcu_y):
+    def __init__(self, start, end, components, mcus_per_row, mcu_rows):
         self.start = start
         self.end = end
-        self.comps = comps
-        self.mcu_x = mcu_x
-        self.mcu_y = mcu_y
+        self.components = components
+        self.mcus_per_row = mcus_per_row
+        self.mcu_rows = mcu_rows
 
     def block_layout(self):
         """For every block of one MCU: (component index, dy, dx)."""
-        out = []
-        for ci, (h, v, _q, _dc, _ac) in enumerate(self.comps):
-            for dy in range(v):
-                for dx in range(h):
-                    out.append((ci, dy, dx))
-        return out
+        layout = []
+        for component, (horizontal, vertical, _, _, _) in enumerate(self.components):
+            for dy in range(vertical):
+                for dx in range(horizontal):
+                    layout.append((component, dy, dx))
+        return layout
+
+    def with_span(self, start, end):
+        """The same scan, located at [start, end) of another buffer."""
+        return ScanInfo(start, end, self.components, self.mcus_per_row, self.mcu_rows)
 
 
 # ---- Functions ---- #
@@ -87,11 +93,11 @@ class ScanInfo(object):
 def _find_scan_end(data, pos):
     """First marker (0xFF followed by neither 0x00 nor RSTn) at or after pos,
     or len(data) if the data stops first."""
-    n = len(data)
+    length = len(data)
     while True:
         pos = data.find(b"\xff", pos)
-        if pos < 0 or pos + 1 >= n:
-            return n
+        if pos < 0 or pos + 1 >= length:
+            return length
         if data[pos + 1] == 0:
             pos += 2
             continue
@@ -101,139 +107,151 @@ def _find_scan_end(data, pos):
 def parse_streams(data):
     """List of ScanInfo for the supported scans found in ``data``."""
     data = bytes(data)
-    n = len(data)
-    dqt = {}
-    dht = {}
-    sof = None
+    length = len(data)
+    quant_tables = {}
+    huffman_tables = {}
+    frame = None
     scans = []
-    pos = data.find(b"\xff\xd8")
-    while pos >= 0:
-        p = pos + 2
-        restart = False
-        while p + 4 <= n and data[p] == 0xFF:
-            marker = data[p + 1]
+    start_of_image = data.find(b"\xff\xd8")
+    while start_of_image >= 0:
+        pos = start_of_image + 2
+        restart_interval = False
+        while pos + 4 <= length and data[pos] == 0xFF:
+            marker = data[pos + 1]
             if marker == 0xD9:  # EOI
-                p += 2
+                pos += 2
                 break
-            seg_len = (data[p + 2] << 8) | data[p + 3]
-            if seg_len < 2 or p + 2 + seg_len > n:
+            segment_length = (data[pos + 2] << 8) | data[pos + 3]
+            if segment_length < 2 or pos + 2 + segment_length > length:
                 break
-            seg = data[p + 4:p + 2 + seg_len]
-            p += 2 + seg_len
-            if marker == 0xDB:
-                if not _read_dqt(seg, dqt):
+            segment = data[pos + 4:pos + 2 + segment_length]
+            pos += 2 + segment_length
+            if marker == 0xDB:  # DQT
+                if not _read_quant_tables(segment, quant_tables):
                     break
-            elif marker == 0xC4:
-                if not _read_dht(seg, dht):
+            elif marker == 0xC4:  # DHT
+                if not _read_huffman_tables(segment, huffman_tables):
                     break
-            elif marker in (0xC0, 0xC1):
-                sof = _read_sof(seg)
+            elif marker in (0xC0, 0xC1):  # SOF0 / SOF1
+                frame = _read_frame(segment)
             elif marker in (0xC2, 0xC3) or 0xC5 <= marker <= 0xCF and marker != 0xC8:
-                sof = None  # progressive / lossless / arithmetic: unsupported
-            elif marker == 0xDD:
-                if len(seg) >= 2 and (seg[0] << 8 | seg[1]):
-                    restart = True
-            elif marker == 0xDA:
-                end = _find_scan_end(data, p)
-                info = None if restart else _scan_info(seg, sof, dqt, dht, p, end)
-                if info is not None:
-                    scans.append(info)
-                p = end
-        pos = data.find(b"\xff\xd8", max(p, pos + 2))
+                frame = None  # progressive / lossless / arithmetic: unsupported
+            elif marker == 0xDD:  # DRI
+                if len(segment) >= 2 and (segment[0] << 8 | segment[1]):
+                    restart_interval = True
+            elif marker == 0xDA:  # SOS
+                end = _find_scan_end(data, pos)
+                if not restart_interval:
+                    info = _scan_info(segment, frame, quant_tables, huffman_tables, pos, end)
+                    if info is not None:
+                        scans.append(info)
+                pos = end
+        start_of_image = data.find(b"\xff\xd8", max(pos, start_of_image + 2))
     return scans
 
 
-def _read_dqt(seg, dqt):
-    q = 0
-    while q < len(seg):
-        pq, tq = seg[q] >> 4, seg[q] & 15
-        q += 1
-        size = 128 if pq else 64
-        if q + size > len(seg):
+def _read_quant_tables(segment, quant_tables):
+    """DQT segment -> quant_tables[id] = 64 values in natural order (0 -> 1)."""
+    pos = 0
+    while pos < len(segment):
+        sixteen_bit, table_id = segment[pos] >> 4, segment[pos] & 15
+        pos += 1
+        size = 128 if sixteen_bit else 64
+        if pos + size > len(segment):
             return False
-        if pq:
-            vals = [(seg[q + 2 * i] << 8) | seg[q + 2 * i + 1] for i in range(64)]
+        if sixteen_bit:
+            values = [(segment[pos + 2 * i] << 8) | segment[pos + 2 * i + 1] for i in range(64)]
         else:
-            vals = list(seg[q:q + 64])
-        q += size
-        nat = [0] * 64
+            values = list(segment[pos:pos + 64])
+        pos += size
+        natural = [0] * 64
         for k in range(64):
-            nat[ZIGZAG[k]] = vals[k] or 1
-        dqt[tq] = nat
+            natural[ZIGZAG[k]] = values[k] or 1
+        quant_tables[table_id] = natural
     return True
 
 
-def _read_dht(seg, dht):
-    q = 0
-    while q < len(seg):
-        if q + 17 > len(seg):
+def _read_huffman_tables(segment, huffman_tables):
+    """DHT segment -> huffman_tables[(class, id)] = HuffTable (class 0 = DC, 1 = AC)."""
+    pos = 0
+    while pos < len(segment):
+        if pos + 17 > len(segment):
             return False
-        tc, th = seg[q] >> 4, seg[q] & 15
-        counts = list(seg[q + 1:q + 17])
+        table_class, table_id = segment[pos] >> 4, segment[pos] & 15
+        counts = list(segment[pos + 1:pos + 17])
         total = sum(counts)
-        if q + 17 + total > len(seg):
+        if pos + 17 + total > len(segment):
             return False
-        symbols = list(seg[q + 17:q + 17 + total])
-        q += 17 + total
+        symbols = list(segment[pos + 17:pos + 17 + total])
+        pos += 17 + total
         try:
-            dht[(tc, th)] = HuffTable(counts, symbols)
+            huffman_tables[(table_class, table_id)] = HuffTable(counts, symbols)
         except ValueError:
             return False
     return True
 
 
-def _read_sof(seg):
-    if len(seg) < 6:
+def _read_frame(segment):
+    """SOF segment -> (height, width, {component id: (h, v, quant table id)}),
+    or None if unsupported."""
+    if len(segment) < 6:
         return None
-    precision, height, width, ncomp = struct.unpack_from(">BHHB", seg, 0)
-    if precision != 8 or len(seg) < 6 + 3 * ncomp or not height or not width:
+    precision, height, width, component_count = struct.unpack_from(">BHHB", segment, 0)
+    if precision != 8 or len(segment) < 6 + 3 * component_count or not height or not width:
         return None
-    comps = {}
-    for i in range(ncomp):
-        cid, hv, tq = seg[6 + 3 * i], seg[7 + 3 * i], seg[8 + 3 * i]
-        h, v = hv >> 4, hv & 15
-        if not (1 <= h <= 4 and 1 <= v <= 4):
+    components = {}
+    for i in range(component_count):
+        component_id = segment[6 + 3 * i]
+        sampling = segment[7 + 3 * i]
+        quant_table_id = segment[8 + 3 * i]
+        horizontal, vertical = sampling >> 4, sampling & 15
+        if not (1 <= horizontal <= 4 and 1 <= vertical <= 4):
             return None
-        comps[cid] = (h, v, tq)
-    return (height, width, comps, ncomp)
+        components[component_id] = (horizontal, vertical, quant_table_id)
+    return (height, width, components)
 
 
-def _scan_info(seg, sof, dqt, dht, start, end):
-    if sof is None or not seg:
+def _scan_info(segment, frame, quant_tables, huffman_tables, start, end):
+    """SOS segment -> ScanInfo, or None if the scan is not baseline
+    sequential or a table it needs is missing."""
+    if frame is None or not segment:
         return None
-    height, width, comps, ncomp = sof
-    ns = seg[0]
-    if len(seg) < 4 + 2 * ns or ns < 1:
+    height, width, frame_components = frame
+    scan_component_count = segment[0]
+    if len(segment) < 4 + 2 * scan_component_count or scan_component_count < 1:
         return None
-    ss, se, ahal = seg[1 + 2 * ns], seg[2 + 2 * ns], seg[3 + 2 * ns]
-    if ss != 0 or se != 63 or ahal != 0:
+    spectral_start = segment[1 + 2 * scan_component_count]
+    spectral_end = segment[2 + 2 * scan_component_count]
+    approximation = segment[3 + 2 * scan_component_count]
+    if spectral_start != 0 or spectral_end != 63 or approximation != 0:
         return None
-    hmax = max(c[0] for c in comps.values())
-    vmax = max(c[1] for c in comps.values())
-    out = []
-    for i in range(ns):
-        cid, tables = seg[1 + 2 * i], seg[2 + 2 * i]
-        if cid not in comps:
+    max_horizontal = max(c[0] for c in frame_components.values())
+    max_vertical = max(c[1] for c in frame_components.values())
+    components = []
+    for i in range(scan_component_count):
+        component_id, table_ids = segment[1 + 2 * i], segment[2 + 2 * i]
+        if component_id not in frame_components:
             return None
-        h, v, tq = comps[cid]
-        dc = dht.get((0, tables >> 4))
-        ac = dht.get((1, tables & 15))
-        q = dqt.get(tq)
-        if dc is None or ac is None or q is None:
+        horizontal, vertical, quant_table_id = frame_components[component_id]
+        dc_table = huffman_tables.get((0, table_ids >> 4))
+        ac_table = huffman_tables.get((1, table_ids & 15))
+        quant_table = quant_tables.get(quant_table_id)
+        if dc_table is None or ac_table is None or quant_table is None:
             return None
-        out.append((h, v, list(q), dc, ac))
-    if ns == 1:
+        components.append((horizontal, vertical, list(quant_table), dc_table, ac_table))
+    if scan_component_count == 1:
         # non-interleaved: one block per MCU over the component's own grid
-        h, v = out[0][0], out[0][1]
-        cw = (width * h + hmax - 1) // hmax
-        chh = (height * v + vmax - 1) // vmax
-        out = [(1, 1) + out[0][2:]]
-        mcu_x, mcu_y = (cw + 7) // 8, (chh + 7) // 8
+        horizontal, vertical = components[0][0], components[0][1]
+        component_width = (width * horizontal + max_horizontal - 1) // max_horizontal
+        component_height = (height * vertical + max_vertical - 1) // max_vertical
+        components = [(1, 1) + components[0][2:]]
+        mcus_per_row = (component_width + 7) // 8
+        mcu_rows = (component_height + 7) // 8
     else:
-        mcu_x = (width + 8 * hmax - 1) // (8 * hmax)
-        mcu_y = (height + 8 * vmax - 1) // (8 * vmax)
-    info = ScanInfo(start, end, out, mcu_x, mcu_y)
-    if mcu_x * mcu_y * len(info.block_layout()) > MAX_BLOCKS:
+        mcus_per_row = (width + 8 * max_horizontal - 1) // (8 * max_horizontal)
+        mcu_rows = (height + 8 * max_vertical - 1) // (8 * max_vertical)
+    info = ScanInfo(start, end, components, mcus_per_row, mcu_rows)
+    if mcus_per_row * mcu_rows * len(info.block_layout()) > MAX_BLOCKS:
         return None
     return info
 
@@ -244,80 +262,88 @@ def destuff(buf):
 
 
 def stuff(buf):
+    """Add JPEG byte stuffing (0xFF -> 0xFF 0x00)."""
     return bytes(buf).replace(b"\xff", b"\xff\x00")
 
 
-def huffman_decode(bits, nbits, info):
-    """Decode as many complete MCUs as fit in the first ``nbits`` bits of the
-    destuffed scan ``bits``. Returns (blocks, mcus, bits_used); blocks is a
-    flat list of 64-entry coefficient lists in natural order, DC as its value
-    (not the difference)."""
+def huffman_decode(bits, bit_count, info):
+    """Decode as many complete MCUs as fit in the first ``bit_count`` bits of
+    the destuffed scan ``bits``. Returns (blocks, mcus, bits_used); blocks is
+    a flat list of 64-entry coefficient lists in natural order, DC as its
+    value (not the difference)."""
     # one block reads at most 64 * (16 + 11) bits, so this padding keeps every
     # read in range until the per-block bounds check below stops the loop
-    raw = bytes(bits) + bytes(256)
+    padded = bytes(bits) + bytes(256)
     layout = info.block_layout()
-    tables = [(ci, info.comps[ci][3].lookup, info.comps[ci][4].lookup) for ci, _, _ in layout]
-    pred = [0] * len(info.comps)
-    zz = ZIGZAG
+    tables = [(component, info.components[component][3].lookup,
+               info.components[component][4].lookup) for component, _, _ in layout]
+    dc_prediction = [0] * len(info.components)
+    zigzag = ZIGZAG
     blocks = []
-    pos = 0
+    pos = 0  # bit position
     used = 0
     mcus = 0
-    total = info.mcu_x * info.mcu_y
+    total = info.mcus_per_row * info.mcu_rows
     while mcus < total:
         mcu_blocks = []
-        for ci, dct, act in tables:
-            if pos > nbits:
+        for component, dc_lookup, ac_lookup in tables:
+            if pos > bit_count:
                 return blocks, mcus, used
-            blk = [0] * 64
-            p = pos >> 3
-            e = dct[((raw[p] << 16 | raw[p + 1] << 8 | raw[p + 2]) >> (8 - (pos & 7))) & 0xFFFF]
-            if not e:
+            block = [0] * 64
+            # DC: Huffman-coded size, then that many bits of the difference
+            byte_pos = pos >> 3
+            entry = dc_lookup[((padded[byte_pos] << 16 | padded[byte_pos + 1] << 8
+                                | padded[byte_pos + 2]) >> (8 - (pos & 7))) & 0xFFFF]
+            if not entry:
                 return blocks, mcus, used
-            s = e >> 8
-            pos += e & 255
-            if s:
-                if s > 11:
+            size = entry >> 8
+            pos += entry & 255
+            if size:
+                if size > 11:
                     return blocks, mcus, used
-                p = pos >> 3
-                v = ((raw[p] << 24 | raw[p + 1] << 16 | raw[p + 2] << 8 | raw[p + 3])
-                     >> (32 - s - (pos & 7))) & ((1 << s) - 1)
-                pos += s
-                if v < (1 << (s - 1)):
-                    v -= (1 << s) - 1
-                pred[ci] += v
-            blk[0] = pred[ci]
+                byte_pos = pos >> 3
+                value = ((padded[byte_pos] << 24 | padded[byte_pos + 1] << 16
+                          | padded[byte_pos + 2] << 8 | padded[byte_pos + 3])
+                         >> (32 - size - (pos & 7))) & ((1 << size) - 1)
+                pos += size
+                if value < (1 << (size - 1)):
+                    value -= (1 << size) - 1
+                dc_prediction[component] += value
+            block[0] = dc_prediction[component]
+            # AC: Huffman-coded (zero run, size) pairs, then the value bits
             k = 1
             while k < 64:
-                p = pos >> 3
-                e = act[((raw[p] << 16 | raw[p + 1] << 8 | raw[p + 2]) >> (8 - (pos & 7))) & 0xFFFF]
-                if not e:
+                byte_pos = pos >> 3
+                entry = ac_lookup[((padded[byte_pos] << 16 | padded[byte_pos + 1] << 8
+                                    | padded[byte_pos + 2]) >> (8 - (pos & 7))) & 0xFFFF]
+                if not entry:
                     return blocks, mcus, used
-                pos += e & 255
-                rs = e >> 8
-                s = rs & 15
-                if not s:
-                    if rs == 0xF0:
+                pos += entry & 255
+                run_size = entry >> 8
+                size = run_size & 15
+                if not size:
+                    if run_size == 0xF0:  # ZRL: 16 zeros
                         k += 16
                         if k > 63:
                             return blocks, mcus, used
                         continue
-                    if rs:
+                    if run_size:
                         return blocks, mcus, used
-                    break
-                k += rs >> 4
-                if k > 63 or s > 10:
+                    break  # EOB: the rest of the block is zero
+                k += run_size >> 4
+                if k > 63 or size > 10:
                     return blocks, mcus, used
-                p = pos >> 3
-                v = ((raw[p] << 24 | raw[p + 1] << 16 | raw[p + 2] << 8 | raw[p + 3])
-                     >> (32 - s - (pos & 7))) & ((1 << s) - 1)
-                pos += s
-                if v < (1 << (s - 1)):
-                    v -= (1 << s) - 1
-                blk[zz[k]] = v
+                byte_pos = pos >> 3
+                value = ((padded[byte_pos] << 24 | padded[byte_pos + 1] << 16
+                          | padded[byte_pos + 2] << 8 | padded[byte_pos + 3])
+                         >> (32 - size - (pos & 7))) & ((1 << size) - 1)
+                pos += size
+                if value < (1 << (size - 1)):
+                    value -= (1 << size) - 1
+                block[zigzag[k]] = value
                 k += 1
-            mcu_blocks.append(blk)
-        if pos > nbits:
+            mcu_blocks.append(block)
+        if pos > bit_count:
             break
         blocks.extend(mcu_blocks)
         mcus += 1
@@ -326,62 +352,62 @@ def huffman_decode(bits, nbits, info):
 
 
 def huffman_encode(blocks, info):
-    """Inverse of ``huffman_decode`` for complete MCUs: returns (bytes, nbits)
-    of the destuffed bit string (last byte zero-padded)."""
+    """Inverse of ``huffman_decode`` for complete MCUs: returns (bytes,
+    bit_count) of the destuffed bit string (last byte zero-padded)."""
     layout = info.block_layout()
-    per_mcu = len(layout)
-    tables = [(ci, info.comps[ci][3].codes, info.comps[ci][4].codes) for ci, _, _ in layout]
-    pred = [0] * len(info.comps)
-    zz = ZIGZAG
+    blocks_per_mcu = len(layout)
+    tables = [(component, info.components[component][3].codes,
+               info.components[component][4].codes) for component, _, _ in layout]
+    dc_prediction = [0] * len(info.components)
+    zigzag = ZIGZAG
     out = bytearray()
-    acc = 0
-    nacc = 0
+    pending = 0       # bits not yet written to out
+    pending_count = 0
     total_bits = 0
-    for b, blk in enumerate(blocks):
-        ci, dcc, acc_codes = tables[b % per_mcu]
-        # collect (code, length) pairs for this block, then flush
-        diff = blk[0] - pred[ci]
-        pred[ci] = blk[0]
-        a = -diff if diff < 0 else diff
-        s = a.bit_length()
-        code, length = dcc[s]
-        acc = (acc << length) | code
-        nacc += length
-        if s:
-            acc = (acc << s) | (diff if diff > 0 else diff + (1 << s) - 1)
-            nacc += s
+    for block_index, block in enumerate(blocks):
+        component, dc_codes, ac_codes = tables[block_index % blocks_per_mcu]
+        difference = block[0] - dc_prediction[component]
+        dc_prediction[component] = block[0]
+        size = abs(difference).bit_length()
+        code, length = dc_codes[size]
+        pending = (pending << length) | code
+        pending_count += length
+        if size:
+            # negative values are sent as value - 1 in `size` bits
+            pending = (pending << size) | (difference if difference > 0
+                                           else difference + (1 << size) - 1)
+            pending_count += size
         run = 0
         for k in range(1, 64):
-            v = blk[zz[k]]
-            if not v:
+            value = block[zigzag[k]]
+            if not value:
                 run += 1
                 continue
             while run > 15:
-                code, length = acc_codes[0xF0]
-                acc = (acc << length) | code
-                nacc += length
+                code, length = ac_codes[0xF0]
+                pending = (pending << length) | code
+                pending_count += length
                 run -= 16
-            a = -v if v < 0 else v
-            s = a.bit_length()
-            code, length = acc_codes[(run << 4) | s]
-            acc = (acc << length) | code
-            nacc += length
-            acc = (acc << s) | (v if v > 0 else v + (1 << s) - 1)
-            nacc += s
+            size = abs(value).bit_length()
+            code, length = ac_codes[(run << 4) | size]
+            pending = (pending << length) | code
+            pending_count += length
+            pending = (pending << size) | (value if value > 0 else value + (1 << size) - 1)
+            pending_count += size
             run = 0
         if run:
-            code, length = acc_codes[0]
-            acc = (acc << length) | code
-            nacc += length
-        if nacc >= 64:
-            keep = nacc & 7
-            nbytes = nacc >> 3
-            out += (acc >> keep).to_bytes(nbytes, "big")
-            acc &= (1 << keep) - 1
-            nacc = keep
-            total_bits += nbytes * 8
-    total_bits += nacc
-    if nacc:
-        pad = (-nacc) & 7
-        out += (acc << pad).to_bytes((nacc + pad) >> 3, "big")
+            code, length = ac_codes[0]  # EOB
+            pending = (pending << length) | code
+            pending_count += length
+        if pending_count >= 64:
+            keep = pending_count & 7
+            byte_count = pending_count >> 3
+            out += (pending >> keep).to_bytes(byte_count, "big")
+            pending &= (1 << keep) - 1
+            pending_count = keep
+            total_bits += byte_count * 8
+    total_bits += pending_count
+    if pending_count:
+        pad = (-pending_count) & 7
+        out += (pending << pad).to_bytes((pending_count + pad) >> 3, "big")
     return bytes(out), total_bits
