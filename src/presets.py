@@ -79,12 +79,13 @@ def tree_text_plan2(primer=3 | PRIMER_FAST):
     # English text: tree_text_plan with one Huffman tree per previous byte
     # (TreeContextMixCodec2; about 20% fewer decisions per byte) and the time
     # that saves spent on a sixth context, the current word together with
-    # the word before it. 1.1% smaller than tree_text_plan on Samp1 in about
-    # the same time.
+    # the word before it. 1.2% smaller than tree_text_plan on Samp1 in about
+    # the same time. (pair_weight=64, pair_minimum=12 saves 15 more bytes
+    # there but needs ~2% more decisions.)
     modes = (INDIRECT << 6) | (INDIRECT << 8)
     return Plan(TreeContextMixCodec2([[(ORDER, 1)], [(ORDER, 2)], [(ORDER, 3)],
                                       [(ORDER, 4)], [(WORD, 0)], [(WORD, 1)]],
-                                     learning_rate=5, apm_rate=0, match_min_length=5,
+                                     learning_rate=6, apm_rate=0, match_min_length=5,
                                      primer=primer, previous_byte_mixer=1, context_modes=modes,
                                      skip_threshold=60, pair_weight=256, pair_minimum=8),
                 name="text-trees")
