@@ -28,10 +28,11 @@ from operator import sub
 
 from cm_codec import ORDER, POS, ContextMixCodec
 from factory import Plan
-from presets import (image_plan4, jpeg_plan4, tree_text_plan, tree_text_plan2, tree_tick_plan2,
+from presets import (image_plan4, jpeg_plan5, tree_text_plan, tree_text_plan2, tree_tick_plan2,
                      tree_words_plan)
 from raw_codec import RawCodec
 from transforms import DeltaTransform, LaneSplitTransform
+from tree_cm import PRIMER_FAST
 
 
 # ---- Constants ---- #
@@ -71,6 +72,7 @@ class Profile(object):
         self.period = 0         # clock period of big-endian 16-bit words (0: none)
         self.tiff = False       # payload is a TIFF file
         self.english = False    # text with common English words (use the primer)
+        self.english_throughout = False  # ... in every part of the file, not only its start
         self.notes = []         # free-form findings, for logs
 
     def __repr__(self):
@@ -125,6 +127,12 @@ def _text_fraction(buf):
         return 0.0
     text_count = len(bytes(buf).translate(None, _NON_TEXT))  # drops non-text bytes in C
     return text_count / len(buf)
+
+
+def _is_english(buf):
+    """True if the very common English words are frequent in ``buf``."""
+    lowered = bytes(buf).lower()
+    return sum(lowered.count(word) for word in _ENGLISH_WORDS) * 400 >= len(lowered)
 
 
 def _tiff_info(buf):
@@ -201,8 +209,15 @@ def analyze(data):
     sample = payload[:SAMPLE_BYTES]
     if _text_fraction(sample) > 0.97:
         profile.kind = "text"
-        lowered = sample.lower()
-        profile.english = sum(lowered.count(w) for w in _ENGLISH_WORDS) * 400 >= len(lowered)
+        profile.english = _is_english(sample)
+        # The trees per previous byte of tree_text_plan2 are built from the
+        # primer; they cost bytes where the file stops looking like it (e.g.
+        # binary data after the text), so every block has to pass.
+        blocks = [payload[start:start + SAMPLE_BYTES]
+                  for start in range(0, len(payload), SAMPLE_BYTES)]
+        profile.english_throughout = profile.english and all(
+            _text_fraction(block) > 0.97 and _is_english(block)
+            for block in blocks if len(block) >= 1024)
         return profile
 
     # fixed-size records: bytes at different offsets in the record look
@@ -256,7 +271,9 @@ def candidate_plans(profile):
     CPython."""
     start = profile.header_len
     if profile.kind == "text":
-        return [tree_text_plan2() if profile.english else tree_text_plan(0)]
+        if profile.english_throughout:
+            return [tree_text_plan2()]
+        return [tree_text_plan((3 | PRIMER_FAST) if profile.english else 0)]
     if profile.kind == "words":
         width = profile.word_size
         if profile.period:
@@ -270,7 +287,7 @@ def candidate_plans(profile):
     if profile.kind == "image8":
         return [image_plan4(profile.width)]
     if profile.kind == "jpeg":
-        return [jpeg_plan4(start, profile.tiff)]
+        return [jpeg_plan5(start, profile.tiff)]
     if profile.kind == "random":
         # Already-compressed data: keep the model cheap, raw fallback guards it.
         return [Plan(ContextMixCodec([[(ORDER, 1)], [(ORDER, 2)]]), name="binary-light")]

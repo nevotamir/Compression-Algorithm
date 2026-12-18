@@ -12,23 +12,24 @@ Description:
     the format: append new presets at the end, never reorder or edit them.
 
     Plans in use (analysis.candidate_plans):
-      text   English: tree_text_plan2, the Huffman-tree codec with one tree
-             per previous byte, orders 1-4, the current word, the word pair,
-             a direct match model and the wiki primer. Other text:
-             tree_text_plan (one tree, no word pair, no primer).
+      text   English from start to end: tree_text_plan2, the Huffman-tree
+             codec with one tree per previous byte, orders 1-4, the current
+             word, the word pair, a direct match model and the wiki primer.
+             Other text: tree_text_plan (one tree, no word pair; the primer
+             only if the start is English).
       words  tree_words_plan / tree_tick_plan2: 16-bit records with the
              position in the record, the previous record and the local
-             level; tree_tick_plan2 adds the clock-grid drift (TICK atom),
-             with and without the previous byte.
+             level; tree_tick_plan2 adds the clock-grid drift (TICK atom).
       image  image_plan4: the coarse (left, above) pair, the previous two
              pixels, the gradient predictor W+N-NW (64 levels), the linear
              extrapolations 2W-WW and 2N-NN (32 levels each) and the one
              along the diagonal, 2NW-NWNW, plus an order-1 APM; found by a
              greedy search on Samp4.
-      jpeg   jpeg_plan4: DCT coefficient model version 3, TIFF byte-count
-             table coded as numbers.
+      jpeg   jpeg_plan5: DCT coefficient model version 3, TIFF byte-count
+             table coded as numbers, optimized Huffman tables regenerated
+             from the coefficients instead of stored.
     text_plan, words_plan, tree_tick_plan, image_plan to image_plan3 and
-    jpeg_plan to jpeg_plan3 are no longer chosen by the analyzer; they stay
+    jpeg_plan to jpeg_plan4 are no longer chosen by the analyzer; they stay
     only because their presets are part of the format.
 """
 
@@ -37,7 +38,7 @@ Description:
 from cm_codec import (BYTE, EXTRAP, GRAD, GRADQ, MATCH, MEAN, ORDER, POS, QBYTE, TICK,
                       WORD, ContextMixCodec)
 from factory import Plan, plan_bytes
-from jpeg_codec import JpegCodec, JpegCodec2, JpegCodec3, JpegCodec3Counts
+from jpeg_codec import JpegCodec, JpegCodec2, JpegCodec3, JpegCodec3Counts, JpegCodec4
 from tiff_transform import TiffOffsetsTransform
 from tree_cm import INDIRECT, PRIMER_FAST, TreeContextMixCodec, TreeContextMixCodec2
 
@@ -115,15 +116,16 @@ def tree_tick_plan(period):
 
 
 def tree_tick_plan2(period):
-    # tree_tick_plan with a fifth context, the drift alone (without the
-    # previous byte), and counters that keep averaging for longer (limit 60):
-    # the statistics of such data barely change along the file.
-    tick = (TICK, period | (32 << 6) | (1 << 12))
-    return Plan(TreeContextMixCodec([[(POS, 2), (BYTE, 1)], [(POS, 2), (ORDER, 2)],
-                                     [(POS, 2), (MEAN, 2 + (32 << 8))],
-                                     [(POS, 2), tick, (BYTE, 1)], [(POS, 2), tick]],
-                                    counter_limits=60, learning_rate=6, apm_rate=7,
-                                    previous_byte_mixer=1),
+    # tree_tick_plan with counters that keep averaging for longer (limit 60
+    # instead of 15): the statistics of such data barely change along the
+    # file. (A fifth context, the drift without the previous byte, saves 20
+    # more bytes on Samp2 but costs 0.5 s, and files that only start like
+    # this then come close to the time limit.)
+    plan = tree_tick_plan(period)
+    codec = plan.codec
+    return Plan(TreeContextMixCodec(codec.contexts, counter_limits=60,
+                                    learning_rate=codec.learning_rate, apm_rate=codec.apm_rate,
+                                    previous_byte_mixer=codec.previous_byte_mixer),
                 name="words-tick")
 
 
@@ -204,10 +206,17 @@ def jpeg_plan4(start, tiff):
     return Plan(JpegCodec3Counts(plan.codec.inner), plan.transforms, name="jpeg")
 
 
+def jpeg_plan5(start, tiff):
+    # jpeg_plan4 without the Huffman tables that the coefficients determine
+    # (JpegCodec4).
+    plan = jpeg_plan(start, tiff)
+    return Plan(JpegCodec4(plan.codec.inner), plan.transforms, name="jpeg")
+
+
 PRESET_PLANS = [text_plan(), words_plan(2), image_plan(512), jpeg_plan(0, True),
                 tree_text_plan(2), tree_text_plan(0), tree_words_plan(2),
                 tree_text_plan(3 | PRIMER_FAST), image_plan2(512), tree_tick_plan(48),
                 jpeg_plan2(0, True), jpeg_plan3(0, True),
                 jpeg_plan4(0, True), image_plan3(512), tree_text_plan2(),
-                tree_tick_plan2(48), image_plan4(512)]
+                tree_tick_plan2(48), image_plan4(512), jpeg_plan5(0, True)]
 PRESET_BLOBS = [plan_bytes(plan) for plan in PRESET_PLANS]

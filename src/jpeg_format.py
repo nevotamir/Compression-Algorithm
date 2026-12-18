@@ -16,6 +16,15 @@ Description:
     plus a snapshot of the tables in force. It is run on the original file by
     the encoder and on the file *with the scans cut out* by the decoder; both
     see the same headers in the same order, so they get the same tables.
+
+    ``regenerated_tables`` rebuilds the Huffman tables an encoder with
+    "optimized Huffman tables" made for a scan: they depend only on how often
+    each symbol occurs in the scan, so a decoder that has the coefficients
+    does not need them stored (jpeg_codec.JpegCodec4).
+
+    ``pack_quant_tables`` / ``unpack_quant_tables`` write a quantization
+    table that is one of the JPEG standard's two example tables scaled to a
+    quality 1..100 (what libjpeg-based encoders use) as that quality alone.
 """
 
 # ---- Imports ---- #
@@ -33,13 +42,31 @@ ZIGZAG = (0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
 
 MAX_BLOCKS = 1 << 18  # refuse absurd frame sizes (inputs are at most 1 MiB)
 
+# The example quantization tables of the JPEG standard (Annex K, tables K.1
+# and K.2), in natural order: luminance, then chrominance.
+STANDARD_QUANT = (
+    (16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55,
+     14, 13, 16, 24, 40, 57, 69, 56, 14, 17, 22, 29, 51, 87, 80, 62,
+     18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113, 92,
+     49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103, 99),
+    (17, 18, 24, 47, 99, 99, 99, 99, 18, 21, 26, 66, 99, 99, 99, 99,
+     24, 26, 56, 99, 99, 99, 99, 99, 47, 66, 99, 99, 99, 99, 99, 99,
+     99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
+     99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99))
+
 
 # ---- Classes ---- #
 
 class HuffTable(object):
-    """One Huffman table: a 16-bit lookup for decoding, a code map for encoding."""
+    """One Huffman table: a 16-bit lookup for decoding, a code map for encoding.
+
+    ``start``/``length``: where its 16 counts and its symbols sit in the
+    parsed buffer; ``segment_end``: end of the DHT segment that holds it."""
 
     def __init__(self, counts, symbols):
+        self.start = -1
+        self.length = 0
+        self.segment_end = -1
         # lookup[next 16 bits] = (symbol << 8) | code length, 0 = invalid code
         self.lookup = [0] * 65536
         self.codes = {}  # symbol -> (code, length)
@@ -104,8 +131,10 @@ def _find_scan_end(data, pos):
         return pos
 
 
-def parse_streams(data):
-    """List of ScanInfo for the supported scans found in ``data``."""
+def parse_streams(data, quant_spans=None):
+    """List of ScanInfo for the supported scans found in ``data``. If
+    ``quant_spans`` is a list, the position of every 8-bit quantization
+    table (its 64 bytes) is appended to it."""
     data = bytes(data)
     length = len(data)
     quant_tables = {}
@@ -127,10 +156,12 @@ def parse_streams(data):
             segment = data[pos + 4:pos + 2 + segment_length]
             pos += 2 + segment_length
             if marker == 0xDB:  # DQT
-                if not _read_quant_tables(segment, quant_tables):
+                if not _read_quant_tables(segment, quant_tables, quant_spans,
+                                          pos - len(segment)):
                     break
             elif marker == 0xC4:  # DHT
-                if not _read_huffman_tables(segment, huffman_tables):
+                if not _read_huffman_tables(segment, huffman_tables,
+                                            pos - len(segment)):
                     break
             elif marker in (0xC0, 0xC1):  # SOF0 / SOF1
                 frame = _read_frame(segment)
@@ -150,8 +181,9 @@ def parse_streams(data):
     return scans
 
 
-def _read_quant_tables(segment, quant_tables):
-    """DQT segment -> quant_tables[id] = 64 values in natural order (0 -> 1)."""
+def _read_quant_tables(segment, quant_tables, spans=None, offset=0):
+    """DQT segment -> quant_tables[id] = 64 values in natural order (0 -> 1).
+    ``spans``, ``offset``: see parse_streams (offset = position of segment)."""
     pos = 0
     while pos < len(segment):
         sixteen_bit, table_id = segment[pos] >> 4, segment[pos] & 15
@@ -163,6 +195,8 @@ def _read_quant_tables(segment, quant_tables):
             values = [(segment[pos + 2 * i] << 8) | segment[pos + 2 * i + 1] for i in range(64)]
         else:
             values = list(segment[pos:pos + 64])
+            if spans is not None:
+                spans.append(offset + pos)
         pos += size
         natural = [0] * 64
         for k in range(64):
@@ -171,8 +205,13 @@ def _read_quant_tables(segment, quant_tables):
     return True
 
 
-def _read_huffman_tables(segment, huffman_tables):
-    """DHT segment -> huffman_tables[(class, id)] = HuffTable (class 0 = DC, 1 = AC)."""
+def _read_huffman_tables(segment, huffman_tables, offset=0):
+    """DHT segment -> huffman_tables[(class, id)] = HuffTable (class 0 = DC, 1 = AC).
+    ``offset``: position of ``segment`` in the parsed buffer.
+
+    A table whose 16 counts are all zero codes nothing, so no encoder writes
+    one; here it stands for a table that was blanked out to be regenerated
+    (jpeg_codec.JpegCodec4) and takes the whole rest of the segment."""
     pos = 0
     while pos < len(segment):
         if pos + 17 > len(segment):
@@ -183,11 +222,15 @@ def _read_huffman_tables(segment, huffman_tables):
         if pos + 17 + total > len(segment):
             return False
         symbols = list(segment[pos + 17:pos + 17 + total])
-        pos += 17 + total
         try:
-            huffman_tables[(table_class, table_id)] = HuffTable(counts, symbols)
+            table = HuffTable(counts, symbols)
         except ValueError:
             return False
+        table.start = offset + pos + 1
+        table.length = 16 + total if total else len(segment) - pos - 1
+        table.segment_end = offset + len(segment)
+        huffman_tables[(table_class, table_id)] = table
+        pos += 1 + table.length
     return True
 
 
@@ -411,3 +454,171 @@ def huffman_encode(blocks, info):
         pad = (-pending_count) & 7
         out += (pending << pad).to_bytes((pending_count + pad) >> 3, "big")
     return bytes(out), total_bits
+
+
+def symbol_counts(blocks, info):
+    """How often each Huffman symbol occurs when ``blocks`` (complete MCUs)
+    are coded: a list of (HuffTable, 256 counts), one entry per distinct
+    table of the scan, in order of first use. Same symbols as
+    ``huffman_encode`` writes."""
+    layout = info.block_layout()
+    blocks_per_mcu = len(layout)
+    counts = {}  # id(table) -> counts
+    order = []
+    tables = []
+    for component, _, _ in layout:
+        pair = []
+        for table in info.components[component][3:5]:
+            if id(table) not in counts:
+                counts[id(table)] = [0] * 256
+                order.append(table)
+            pair.append(counts[id(table)])
+        tables.append((component, pair[0], pair[1]))
+    dc_prediction = [0] * len(info.components)
+    zigzag = ZIGZAG
+    for block_index, block in enumerate(blocks):
+        component, dc_counts, ac_counts = tables[block_index % blocks_per_mcu]
+        difference = block[0] - dc_prediction[component]
+        dc_prediction[component] = block[0]
+        dc_counts[abs(difference).bit_length()] += 1
+        run = 0
+        for k in range(1, 64):
+            value = block[zigzag[k]]
+            if not value:
+                run += 1
+                continue
+            if run > 15:
+                ac_counts[0xF0] += run >> 4
+                run &= 15
+            ac_counts[(run << 4) | abs(value).bit_length()] += 1
+            run = 0
+        if run:
+            ac_counts[0] += 1  # EOB
+    return [(table, counts[id(table)]) for table in order]
+
+
+def optimal_table(counts):
+    """The Huffman table libjpeg makes for these symbol counts when it
+    optimizes the tables (jpeg_gen_optimal_table in jchuff.c, the procedure
+    of the JPEG standard, section K.2): 16 bytes "codes of each length",
+    then the symbols by code length. Returns None for counts it cannot code
+    (more than 32 bits deep).
+
+    The steps are the usual Huffman merge with libjpeg's tie rule (of equal
+    counts, the larger symbol is merged first), a 257th symbol of count 1
+    that keeps the all-ones code unused, and the standard's rule that
+    shortens codes longer than 16 bits."""
+    frequency = list(counts) + [1]
+    code_size = [0] * 257
+    others = [-1] * 257  # next symbol in the same subtree
+    while True:
+        first = second = -1
+        smallest = 1 << 62
+        for symbol in range(257):
+            if frequency[symbol] and frequency[symbol] <= smallest:
+                smallest = frequency[symbol]
+                first = symbol
+        smallest = 1 << 62
+        for symbol in range(257):
+            if frequency[symbol] and frequency[symbol] <= smallest and symbol != first:
+                smallest = frequency[symbol]
+                second = symbol
+        if second < 0:
+            break
+        frequency[first] += frequency[second]
+        frequency[second] = 0
+        # Every symbol under the two merged subtrees gets one bit longer;
+        # the second subtree's chain is hung after the first one's.
+        symbol = first
+        code_size[symbol] += 1
+        while others[symbol] >= 0:
+            symbol = others[symbol]
+            code_size[symbol] += 1
+        others[symbol] = second
+        symbol = second
+        code_size[symbol] += 1
+        while others[symbol] >= 0:
+            symbol = others[symbol]
+            code_size[symbol] += 1
+    if max(code_size) > 32:
+        return None
+    lengths = [0] * 34
+    for symbol in range(257):
+        if code_size[symbol]:
+            lengths[code_size[symbol]] += 1
+    for length in range(32, 16, -1):
+        while lengths[length] > 0:
+            shorter = length - 2
+            while lengths[shorter] == 0:
+                shorter -= 1
+            lengths[length] -= 2
+            lengths[length - 1] += 1
+            lengths[shorter + 1] += 2
+            lengths[shorter] -= 1
+    longest = 16
+    while lengths[longest] == 0:
+        longest -= 1
+    lengths[longest] -= 1  # the 257th symbol
+    symbols = [symbol for length in range(1, 33) for symbol in range(256)
+               if code_size[symbol] == length]
+    return bytes(lengths[1:17]) + bytes(symbols)
+
+
+def regenerated_tables(blocks, info):
+    """(HuffTable, table bytes) for every table of the scan: the bytes an
+    optimizing encoder would have written for it, or None."""
+    return [(table, optimal_table(counts)) for table, counts in symbol_counts(blocks, info)]
+
+
+def scaled_quant_table(kind, quality):
+    """The 64 bytes (zigzag order, as in a DQT segment) of standard table
+    ``kind`` (0 luminance, 1 chrominance) at ``quality`` 1..100, scaled the
+    way libjpeg does (jpeg_set_quality, baseline: values clamped to 1..255)."""
+    scale = 5000 // quality if quality < 50 else 200 - 2 * quality
+    table = STANDARD_QUANT[kind]
+    return bytes(min(255, max(1, (table[ZIGZAG[k]] * scale + 50) // 100)) for k in range(64))
+
+
+def pack_quant_tables(data):
+    """``data`` with every 8-bit quantization table that equals a scaled
+    standard table replaced by 0, 1 + 100 * kind + (quality - 1), then 62
+    zeros (a real table never starts with 0). Returns ``data`` itself if
+    there is no such table or if ``unpack_quant_tables`` would not give it
+    back."""
+    spans = []
+    try:
+        parse_streams(data, spans)
+    except (ValueError, IndexError):  # not JPEG headers after all
+        return data
+    known = {}
+    for kind in (0, 1):
+        for quality in range(1, 101):
+            # several qualities can give the same table (e.g. all ones)
+            known.setdefault(scaled_quant_table(kind, quality), 100 * kind + quality)
+    packed = bytearray(data)
+    for start in spans:
+        code = known.get(bytes(data[start:start + 64]))
+        if code:
+            packed[start:start + 64] = bytes([0, code]) + bytes(62)
+    packed = bytes(packed)
+    if packed == data:
+        return data
+    try:
+        if unpack_quant_tables(packed) != data:
+            return data
+    except (ValueError, IndexError):
+        return data
+    return packed
+
+
+def unpack_quant_tables(data):
+    """Inverse of ``pack_quant_tables``."""
+    spans = []
+    parse_streams(data, spans)
+    unpacked = bytearray(data)
+    for start in spans:
+        code = data[start + 1]
+        if data[start] == 0 and 1 <= code <= 200 and not any(data[start + 2:start + 64]):
+            unpacked[start:start + 64] = scaled_quant_table((code - 1) // 100,
+                                                            (code - 1) % 100 + 1)
+    return bytes(unpacked)
