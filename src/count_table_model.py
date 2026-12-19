@@ -1,5 +1,5 @@
 """
-Author: Nevo Tamir & other contributers in the future
+Author: Bar Dalal, Shahar Tamir, Nevo Tamir
 Date:   18/12/2026
 
 Description:
