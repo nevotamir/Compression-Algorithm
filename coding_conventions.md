@@ -10,7 +10,7 @@ Every `.py` file starts from this template, copied exactly:
 
 ```python
 """
-Author: Nevo Tamir & other contributers in the future
+Author: Bar Dalal, Shahar Tamir, Nevo Tamir
 Date:   30/09/2026
 
 Description: 
