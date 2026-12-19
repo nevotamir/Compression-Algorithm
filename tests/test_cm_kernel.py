@@ -23,8 +23,9 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "src"))
 
-from cm_codec import (AVG, BYTE, GRAD, HASH_MUL, MASK64, MATCH, MEAN, ORDER,  # noqa: E402
-                      POS, QBYTE, RATE, WORD, ContextMixCodec, logistic_tables)
+from cm_codec import (AVG, BYTE, EXTRAP, GRAD, GRADQ, HASH_MUL, MASK64, MATCH,  # noqa: E402
+                      MEAN, ORDER, POS, QBYTE, WORD, WORD_PAIR_MUL, ContextMixCodec,
+                      logistic_tables)
 from rangecoder import BinaryDecoder, BinaryEncoder  # noqa: E402
 
 
@@ -39,7 +40,13 @@ CONTEXT_LISTS = [
     [[(AVG, 5), (POS, 3)], [(ORDER, 6)], [(ORDER, 0), (BYTE, 3)], [(ORDER, 9)]],
     [[(ORDER, 1)], [(MATCH, 3)], [(WORD, 0)]],
     [[(QBYTE, 8 + 2), (QBYTE, 7 * 8 + 3)], [(POS, 2), (MEAN, 2 + (5 << 8))], [(MATCH, 5)]],
+    [[(EXTRAP, 8 + 3), (EXTRAP, 7 * 8 + 2)], [(GRADQ, 7 * 8 + 2)], [(ORDER, 2)]],
+    [[(ORDER, 1)], [(WORD, 0)], [(WORD, 1)]],           # word and word pair
 ]
+
+# (table_bits, counter_limit, learning_rate, apm, counter_rate) tried with
+# every context list.
+PARAMS = ((22, 30, 6, 0, (10, 15)), (12, 5, 3, 7, (6, 11)), (16, 30, 9, 5 + 16, (10, 20)))
 
 
 # ---- Classes ---- #
@@ -53,7 +60,7 @@ class KernelMatchesReference(unittest.TestCase):
                  bytes(rng.getrandbits(8) for _ in range(2000)),
                  bytes((i * i // 7) & 255 for i in range(3000))]
         for contexts in CONTEXT_LISTS:
-            for params in ((22, 30, 6, 0), (12, 5, 3, 7), (16, 30, 9, 5 + 16)):
+            for params in PARAMS:
                 codec = ContextMixCodec(contexts, *params)
                 for data in blobs:
                     fast = codec.encode(data)
@@ -65,7 +72,7 @@ class KernelMatchesReference(unittest.TestCase):
 
 # ---- Functions ---- #
 
-def reference_hashes(contexts, history, position, word_hash, match_value):
+def reference_hashes(contexts, history, position, word_hash, previous_word, match_value):
     """One 64-bit hash per context for the byte at ``position``."""
     hashes = []
     for context_index, context in enumerate(contexts):
@@ -80,7 +87,8 @@ def reference_hashes(contexts, history, position, word_hash, match_value):
             elif kind == POS:
                 value = position % arg
             elif kind == WORD:
-                value = word_hash
+                # arg 1: the current word together with the word before it
+                value = word_hash + arg * previous_word * WORD_PAIR_MUL
             elif kind == MATCH:
                 value = match_value
             elif kind == QBYTE:
@@ -93,14 +101,22 @@ def reference_hashes(contexts, history, position, word_hash, match_value):
                                     for k in range(1, count + 1)) // count
                 else:
                     value = 1024
-            else:  # GRAD or AVG
+            elif kind == EXTRAP:
+                distance = arg >> 3
+                near = history[position - distance] if position >= distance else 0
+                far = history[position - 2 * distance] if position >= 2 * distance else 0
+                value = min(255, max(0, 2 * near - far)) >> (arg & 7)
+            else:  # GRAD, GRADQ or AVG
+                width = arg >> 3 if kind == GRADQ else arg
                 left = history[position - 1] if position >= 1 else 0
-                above = history[position - arg] if position >= arg else left
+                above = history[position - width] if position >= width else left
                 if kind == AVG:
                     value = (left + above) >> 1
                 else:
-                    above_left = history[position - arg - 1] if position > arg else above
+                    above_left = history[position - width - 1] if position > width else above
                     value = min(255, max(0, left + above - above_left))
+                    if kind == GRADQ:
+                        value >>= arg & 7
             h = ((h ^ value) * HASH_MUL + kind) & MASK64
         hashes.append((h >> 20) ^ (h >> 41))
     return hashes
@@ -112,10 +128,12 @@ def reference_run(codec, history, n, encoder, decoder):
     slot_mask = (1 << codec.table_bits) - 1
     tables = [[2048 << 10] * (slot_mask + 1) for _ in range(context_count)]
     weights = [[(1 << 16) * 3 // 10] * context_count for _ in range(256)]
+    slope, base = codec.counter_rate
+    rate = [65536 * 10 // (slope * count + base) for count in range(64)]
     stretch, squash = logistic_tables()
     slots = [0] * context_count
     stretched = [0] * context_count
-    word_hash = 0
+    word_hash = previous_word = 0
     match_min_length = max([arg for context in codec.contexts
                             for kind, arg in context if kind == MATCH] or [0])
     match_table, match_pointer, match_length, match_value = {}, 0, 0, 1 << 16
@@ -124,7 +142,8 @@ def reference_run(codec, history, n, encoder, decoder):
                        for bucket in range(33)]
     apm_rows = {}
     for position in range(n):
-        hashes = reference_hashes(codec.contexts, history, position, word_hash, match_value)
+        hashes = reference_hashes(codec.contexts, history, position, word_hash,
+                                  previous_word, match_value)
         previous_byte = history[position - 1] if position and apm_order else 0
         partial = 1  # bits of the byte coded so far, after a leading 1
         for bit_index in range(7, -1, -1):
@@ -157,7 +176,7 @@ def reference_run(codec, history, n, encoder, decoder):
                 weight_set[k] += (stretched[k] * error) >> 14
                 slot_value = tables[k][slots[k]]
                 count, probability = slot_value & 63, slot_value >> 6
-                probability += (((65535 if bit else 0) - probability) * RATE[count]) >> 16
+                probability += (((65535 if bit else 0) - probability) * rate[count]) >> 16
                 tables[k][slots[k]] = (probability << 6) | min(count + 1, codec.counter_limit)
             partial = (partial << 1) | bit
         byte = partial & 0xFF
@@ -166,7 +185,12 @@ def reference_run(codec, history, n, encoder, decoder):
             match_table, match_pointer, match_length, match_value = reference_match(
                 history, position, match_min_length, match_table, match_pointer, match_length)
         byte = byte + 32 if 65 <= byte <= 90 else byte
-        word_hash = (word_hash * 263 + byte) & 0xFFFFFFFF if 97 <= byte <= 122 else 0
+        if 97 <= byte <= 122:
+            word_hash = (word_hash * 263 + byte) & 0xFFFFFFFF
+        else:
+            if word_hash:
+                previous_word = word_hash  # the word that just ended
+            word_hash = 0
 
 
 def reference_match(history, position, min_length, match_table, match_pointer, match_length):
