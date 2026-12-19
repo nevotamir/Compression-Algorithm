@@ -28,8 +28,7 @@ from operator import sub
 
 from cm_codec import ORDER, POS, ContextMixCodec
 from factory import Plan
-from presets import (image_plan4, jpeg_plan5, tree_text_plan, tree_text_plan2, tree_tick_plan2,
-                     tree_words_plan)
+from presets import image_plan4, jpeg_plan5, tree_text_plan, tree_tick_plan2, tree_words_plan
 from raw_codec import RawCodec
 from transforms import DeltaTransform, LaneSplitTransform
 from tree_cm import PRIMER_FAST
@@ -72,7 +71,6 @@ class Profile(object):
         self.period = 0         # clock period of big-endian 16-bit words (0: none)
         self.tiff = False       # payload is a TIFF file
         self.english = False    # text with common English words (use the primer)
-        self.english_throughout = False  # ... in every part of the file, not only its start
         self.notes = []         # free-form findings, for logs
 
     def __repr__(self):
@@ -210,14 +208,6 @@ def analyze(data):
     if _text_fraction(sample) > 0.97:
         profile.kind = "text"
         profile.english = _is_english(sample)
-        # The trees per previous byte of tree_text_plan2 are built from the
-        # primer; they cost bytes where the file stops looking like it (e.g.
-        # binary data after the text), so every block has to pass.
-        blocks = [payload[start:start + SAMPLE_BYTES]
-                  for start in range(0, len(payload), SAMPLE_BYTES)]
-        profile.english_throughout = profile.english and all(
-            _text_fraction(block) > 0.97 and _is_english(block)
-            for block in blocks if len(block) >= 1024)
         return profile
 
     # fixed-size records: bytes at different offsets in the record look
@@ -271,8 +261,8 @@ def candidate_plans(profile):
     CPython."""
     start = profile.header_len
     if profile.kind == "text":
-        if profile.english_throughout:
-            return [tree_text_plan2()]
+        # tree_text_plan2 (trees per previous byte) saves ~1% on English text
+        # but costs ~12% more time; kept out to stay inside the time budget.
         return [tree_text_plan((3 | PRIMER_FAST) if profile.english else 0)]
     if profile.kind == "words":
         width = profile.word_size

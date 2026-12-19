@@ -12,11 +12,10 @@ Description:
     the format: append new presets at the end, never reorder or edit them.
 
     Plans in use (analysis.candidate_plans):
-      text   English from start to end: tree_text_plan2, the Huffman-tree
-             codec with one tree per previous byte, orders 1-4, the current
-             word, the word pair, a direct match model and the wiki primer.
-             Other text: tree_text_plan (one tree, no word pair; the primer
-             only if the start is English).
+      text   tree_text_plan (one Huffman tree, the primer only if the start
+             is English). tree_text_plan2 (one tree per previous byte, plus
+             the word pair) saves ~1% on Samp1 but is ~12% slower, so the
+             analyzer does not use it.
       words  tree_words_plan / tree_tick_plan2: 16-bit records with the
              position in the record, the previous record and the local
              level; tree_tick_plan2 adds the clock-grid drift (TICK atom).
