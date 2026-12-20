@@ -28,7 +28,7 @@ from operator import sub
 
 from cm_codec import ORDER, POS, ContextMixCodec
 from factory import Plan
-from presets import image_plan4, jpeg_plan5, tree_text_plan, tree_tick_plan2, tree_words_plan
+from presets import image_plan, jpeg_plan, tree_text_plan, tree_tick_plan, tree_words_plan
 from raw_codec import RawCodec
 from transforms import DeltaTransform, LaneSplitTransform
 from tree_cm import PRIMER_FAST
@@ -261,13 +261,11 @@ def candidate_plans(profile):
     CPython."""
     start = profile.header_len
     if profile.kind == "text":
-        # tree_text_plan2 (trees per previous byte) saves ~1% on English text
-        # but costs ~12% more time; kept out to stay inside the time budget.
         return [tree_text_plan((3 | PRIMER_FAST) if profile.english else 0)]
     if profile.kind == "words":
         width = profile.word_size
         if profile.period:
-            first = tree_tick_plan2(profile.period)
+            first = tree_tick_plan(profile.period)
         else:
             first = tree_words_plan(width)
         lanes = Plan(ContextMixCodec([[(POS, width)], [(POS, width), (ORDER, 1)],
@@ -275,9 +273,9 @@ def candidate_plans(profile):
                      [LaneSplitTransform(width, start)], name="words-lanes")
         return [first, lanes]
     if profile.kind == "image8":
-        return [image_plan4(profile.width)]
+        return [image_plan(profile.width)]
     if profile.kind == "jpeg":
-        return [jpeg_plan5(start, profile.tiff)]
+        return [jpeg_plan(start, profile.tiff)]
     if profile.kind == "random":
         # Already-compressed data: keep the model cheap, raw fallback guards it.
         return [Plan(ContextMixCodec([[(ORDER, 1)], [(ORDER, 2)]]), name="binary-light")]

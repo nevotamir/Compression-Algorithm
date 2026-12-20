@@ -28,9 +28,6 @@ Description:
                   512-wide image; d=2: same lane of the previous 16-bit word)
       (POS, m)    the position modulo m (which byte of a record we are in)
       (WORD, 0)   hash of the letters of the current word (text)
-      (WORD, 1)   the current word together with the word before it
-      (GRAD, w)   clamp(W + N - NW) for an image of width w (gradient predictor)
-      (AVG, w)    (W + N) // 2 for an image of width w
       (MATCH, m)  match model: the byte that followed the last occurrence of
                   the previous m bytes, plus how long the match has lasted
                   (long repeats such as wiki markup become nearly free)
@@ -44,7 +41,7 @@ Description:
                   linear extrapolation of the bytes d and 2d back (d=1: from
                   the two left pixels; d=width: from the two above)
       (GRADQ, a)  clamp(W + N - NW) >> s for an image of width w = a >> 3,
-                  s = a & 7 (GRAD, coarse)
+                  s = a & 7 (the gradient predictor, coarse)
     The analyzer chooses the context list per file; the list is stored in the
     header, so the decoder builds the same model.
 
@@ -69,10 +66,12 @@ from rangecoder import BinaryDecoder, BinaryEncoder
 
 # ---- Constants ---- #
 
-# Context atom kinds (stored in the header, so never renumber them).
-ORDER, BYTE, POS, WORD, GRAD, AVG, MATCH, QBYTE, MEAN, TICK, EXTRAP, GRADQ = range(12)
-ATOM_NAMES = ("ORDER", "BYTE", "POS", "WORD", "GRAD", "AVG", "MATCH", "QBYTE", "MEAN",
-              "TICK", "EXTRAP", "GRADQ")
+# Context atom kinds (stored in the header, so never renumber them; 4 and 5
+# belonged to atoms that are no longer used).
+ORDER, BYTE, POS, WORD = range(4)
+MATCH, QBYTE, MEAN, TICK, EXTRAP, GRADQ = range(6, 12)
+ATOM_NAMES = {ORDER: "ORDER", BYTE: "BYTE", POS: "POS", WORD: "WORD", MATCH: "MATCH",
+              QBYTE: "QBYTE", MEAN: "MEAN", TICK: "TICK", EXTRAP: "EXTRAP", GRADQ: "GRADQ"}
 
 # Interpolation points of squash(d) = 4096 / (1 + e^(-d/256)), as in lpaq1.
 # Integer only, so encoder and decoder agree on every platform.
@@ -87,7 +86,6 @@ DEFAULT_COUNTER_RATE = (10, 15)
 
 MASK64 = (1 << 64) - 1
 HASH_MUL = 0x9E3779B97F4A7C15
-WORD_PAIR_MUL = 0x2F0B3A55  # spreads the previous word's hash in (WORD, 1)
 
 _LOGISTIC_TABLES = []  # [stretch, squash] once built
 
@@ -294,8 +292,6 @@ def atom_code(kind, arg):
     if kind == WORD:
         if arg == 0:
             return ["v = word_hash"]
-        if arg == 1:
-            return ["v = word_hash + previous_word * %d" % WORD_PAIR_MUL]
         raise ValueError("unsupported WORD variant %d" % arg)
     if kind == MATCH:
         return ["v = match_value"]
@@ -320,19 +316,15 @@ def atom_code(kind, arg):
                 % (distance, distance, 2 * distance, 2 * distance),
                 clamp_line("v", 0, 255),
                 "v >>= %d" % shift]
-    if kind == GRAD or kind == AVG or kind == GRADQ:
-        width = arg >> 3 if kind == GRADQ else arg
-        lines = ["left = history[position - 1] if position >= 1 else 0",
-                 "above = history[position - %d] if position >= %d else left" % (width, width)]
-        if kind == AVG:
-            return lines + ["v = (left + above) >> 1"]
-        lines += ["above_left = history[position - %d] if position > %d else above"
-                  % (width + 1, width),
-                  "v = left + above - above_left",
-                  clamp_line("v", 0, 255)]
-        if kind == GRADQ:
-            lines.append("v >>= %d" % (arg & 7))
-        return lines
+    if kind == GRADQ:
+        width = arg >> 3
+        return ["left = history[position - 1] if position >= 1 else 0",
+                "above = history[position - %d] if position >= %d else left" % (width, width),
+                "above_left = history[position - %d] if position > %d else above"
+                % (width + 1, width),
+                "v = left + above - above_left",
+                clamp_line("v", 0, 255),
+                "v >>= %d" % (arg & 7)]
     raise ValueError("unknown context atom %d" % kind)
 
 
@@ -479,19 +471,15 @@ def _match_update(min_length):
             "    match_value = 65536"]
 
 
-def word_update_lines(track_previous=False):
+def word_update_lines():
     """Generated statements that extend the hash of the current word with
-    ``byte`` (letters only, case-folded) or reset it after a non-letter.
-    With ``track_previous``, a word that ends is kept in previous_word."""
-    lines = ["if 65 <= byte <= 90:",
-             "    byte += 32",
-             "if 97 <= byte <= 122:",
-             "    word_hash = (word_hash * 263 + byte) & 4294967295",
-             "else:"]
-    if track_previous:
-        lines += ["    if word_hash:",
-                  "        previous_word = word_hash"]
-    return lines + ["    word_hash = 0"]
+    ``byte`` (letters only, case-folded) or reset it after a non-letter."""
+    return ["if 65 <= byte <= 90:",
+            "    byte += 32",
+            "if 97 <= byte <= 122:",
+            "    word_hash = (word_hash * 263 + byte) & 4294967295",
+            "else:",
+            "    word_hash = 0"]
 
 
 def context_hash_lines(context_index, context):
@@ -516,7 +504,6 @@ def kernel_source(contexts, encoding, apm=0):
     so encoder and decoder still produce bit-identical results."""
     context_count = len(contexts)
     has_word = any(kind == WORD for context in contexts for kind, _ in context)
-    has_previous_word = any(atom == (WORD, 1) for context in contexts for atom in context)
     match_lengths = [arg for context in contexts for kind, arg in context if kind == MATCH]
     match_min_length = max(match_lengths) if match_lengths else 0
     head = ("def kernel(history, n, tables, weights, stretch, squash, partial_hashes, rate, "
@@ -532,7 +519,7 @@ def kernel_source(contexts, encoding, apm=0):
     if match_min_length:
         lines += ["match_pointer = 0", "match_length = 0", "match_value = 1 << 16",
                   "match_table = {}"]
-    lines += ["word_hash = 0", "previous_word = 0", "for position in range(n):"]
+    lines += ["word_hash = 0", "for position in range(n):"]
 
     body = []
     for context_index, context in enumerate(contexts):
@@ -554,7 +541,7 @@ def kernel_source(contexts, encoding, apm=0):
     if match_min_length:
         body += _match_update(match_min_length)
     if has_word:
-        body += word_update_lines(has_previous_word)
+        body += word_update_lines()
     lines += ["    " + line for line in body]
     lines.append("return (low, high)" if encoding else "return None")
     return "\n".join([head] + ["    " + line for line in lines]) + "\n"

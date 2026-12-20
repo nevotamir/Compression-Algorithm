@@ -29,20 +29,18 @@ Description:
 
 from bitio import read_varint, write_varint
 from cm_codec import ContextMixCodec
-from jpeg_codec import JpegCodec, JpegCodec2, JpegCodec3, JpegCodec3Counts, JpegCodec4
+from jpeg_codec import JpegCodec
 from mat_template import read_diffs, write_diffs
 from raw_codec import RawCodec
 from tiff_transform import TiffOffsetsTransform
-from tree_cm import TreeContextMixCodec, TreeContextMixCodec2
+from tree_cm import TreeContextMixCodec
 from transforms import DeltaTransform, LaneSplitTransform
 
 
 # ---- Constants ---- #
 
-CODECS = {cls.codec_id: cls for cls in (RawCodec, ContextMixCodec, JpegCodec,
-                                         TreeContextMixCodec, JpegCodec2,
-                                         JpegCodec3, JpegCodec3Counts,
-                                         TreeContextMixCodec2, JpegCodec4)}
+CODECS = {cls.codec_id: cls for cls in (RawCodec, ContextMixCodec, TreeContextMixCodec,
+                                         JpegCodec)}
 TRANSFORMS = {cls.transform_id: cls for cls in (DeltaTransform, LaneSplitTransform,
                                                 TiffOffsetsTransform)}
 

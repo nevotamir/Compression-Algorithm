@@ -21,8 +21,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "src"))
 
 from analysis import PROBE_TABLE_BITS, _probe_version, analyze, choose_plan  # noqa: E402
-from cm_codec import (AVG, BYTE, GRAD, MATCH, MEAN, ORDER, POS, QBYTE, WORD,  # noqa: E402
-                      ContextMixCodec)
+from cm_codec import (BYTE, EXTRAP, GRADQ, MATCH, MEAN, ORDER, POS, QBYTE,  # noqa: E402
+                      TICK, WORD, ContextMixCodec)
 from decode import decode  # noqa: E402
 from encode import encode  # noqa: E402
 from factory import Plan, pack, plan_bytes, unpack  # noqa: E402
@@ -137,8 +137,9 @@ class Components(unittest.TestCase):
         rng = random.Random(7)
         data = bytes(rng.choice(b"\x00\x10\x11abc") for _ in range(2500))
         contexts = [[], [(ORDER, 2)], [(ORDER, 9)], [(BYTE, 3)], [(POS, 4), (BYTE, 1)],
-                    [(WORD, 0)], [(GRAD, 50)], [(AVG, 50)], [(MATCH, 4)], [(QBYTE, 8 + 3)],
-                    [(MEAN, 2 + (8 << 8))]]
+                    [(WORD, 0)], [(GRADQ, 50 * 8 + 2)], [(EXTRAP, 50 * 8 + 3)], [(MATCH, 4)],
+                    [(QBYTE, 8 + 3)], [(MEAN, 2 + (8 << 8))],
+                    [(TICK, 48 | (32 << 6) | (1 << 12))]]
         plan = Plan(ContextMixCodec(contexts, table_bits=16, counter_limit=10, learning_rate=3,
                                     apm=6 + 16),
                     [DeltaTransform(2, 5), LaneSplitTransform(2, 1)])
