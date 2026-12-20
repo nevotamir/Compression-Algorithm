@@ -11,20 +11,8 @@ Description:
     byte, their number in the list (see factory.pack). The list is part of
     the format: encoder and decoder must use the same list.
 
-    Plans (analysis.candidate_plans):
-      text   tree_text_plan (one Huffman tree, the primer only if the start
-             is English).
-      words  tree_words_plan / tree_tick_plan: 16-bit records with the
-             position in the record, the previous record and the local
-             level; tree_tick_plan adds the clock-grid drift (TICK atom).
-      image  image_plan: the coarse (left, above) pair, the previous two
-             pixels, the gradient predictor W+N-NW (64 levels), the linear
-             extrapolations 2W-WW and 2N-NN (32 levels each) and the one
-             along the diagonal, 2NW-NWNW, plus an order-1 APM; found by a
-             greedy search on Samp4.
-      jpeg   jpeg_plan: JPEG scans coded as DCT coefficients, TIFF
-             byte-count table coded as numbers, optimized Huffman tables
-             regenerated from the coefficients instead of stored.
+    Plans (analysis.candidate_plans; each function says what it models):
+    tree_text_plan, tree_words_plan, tree_tick_plan, image_plan, jpeg_plan.
 """
 
 # ---- Imports ---- #

@@ -194,11 +194,11 @@ class JpegCodec(Codec):
             blocks = [[0] * 64 for _ in range(mcus * len(info.block_layout()))]
             code_scan(coder, info, blocks)
             all_blocks.append(blocks)
-        if any(flags & 2 for _, _, _, _, flags in scans):
+        regenerated = [k for k, scan in enumerate(scans) if scan[4] & 2]
+        if regenerated:
             # Put the blanked Huffman tables back, then read the headers again.
-            regenerated = [scans[k][0] for k in range(cut_count) if scans[k][4] & 2]
-            rest = _restore_tables(rest, infos, regenerated,
-                                   [all_blocks[k] for k in range(cut_count) if scans[k][4] & 2])
+            rest = _restore_tables(rest, infos, [scans[k][0] for k in regenerated],
+                                   [all_blocks[k] for k in regenerated])
             infos = parse_streams(rest)
         out = bytearray()
         last = 0
@@ -279,13 +279,14 @@ def _rebuild_scan(blocks, info, tail_bit_count, tail, lone_ff):
     return segment + b"\xff" if lone_ff else segment
 
 
-def _cut_out(data, cuts):
-    """``data`` without the byte ranges of ``cuts``."""
+def _cut_out(data, spans):
+    """``data`` without the byte ranges [span.start, span.end) of ``spans``
+    (ScanCut or ScanInfo objects, in order)."""
     out = bytearray()
     last = 0
-    for cut in cuts:
-        out += data[last:cut.start]
-        last = cut.end
+    for span in spans:
+        out += data[last:span.start]
+        last = span.end
     out += data[last:]
     return bytes(out)
 
@@ -321,7 +322,6 @@ def _prepare(data, info):
     cut.tail_bit_count = bit_count - used
     cut.tail = whole & ((1 << cut.tail_bit_count) - 1)
     cut.lone_ff = lone_ff
-    cut.regenerated = False
     return cut
 
 
@@ -338,19 +338,13 @@ def _find_cuts(data):
     for _ in range(len(infos) + 1):
         if not chosen:
             return []
-        rest = bytearray()
-        last = 0
         expected_start = {}  # where each cut scan will sit in the rest
         removed = 0
         for i in chosen:
-            start, end = infos[i].start, infos[i].end
-            rest += data[last:start]
-            last = end
-            expected_start[i] = start - removed
-            removed += end - start
-        rest += data[last:]
+            expected_start[i] = infos[i].start - removed
+            removed += infos[i].end - infos[i].start
         try:
-            rest_infos = parse_streams(bytes(rest))
+            rest_infos = parse_streams(_cut_out(data, [infos[i] for i in chosen]))
         except (ValueError, IndexError):
             return []
         if len(rest_infos) != len(infos):
