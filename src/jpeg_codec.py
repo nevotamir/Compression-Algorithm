@@ -3,7 +3,7 @@ Author: Bar Dalal, Shahar Tamir, Nevo Tamir
 Date:   17/12/2026
 
 Description:
-    Lossless JPEG recompression codec (codec id 2).
+    Lossless JPEG recompression codec (codec id 8).
 
     JPEG data is already Huffman coded, so a byte-level model gains little.
     This codec instead
@@ -26,19 +26,18 @@ Description:
     Payload:
         varint  length of the remaining bytes
         varint  length of the inner codec payload, then that payload
-        (JpegCodec4 only) 1 byte: 1 if standard quantization tables in
-                the remaining bytes are packed (jpeg_format.pack_quant_tables)
-        (JpegCodec3Counts and later) varint 1 + position of the byte-count
-                table in the remaining bytes, or 0 if none was cut out; if
-                one was: varint entries, 1 byte (1 = big-endian), varint
-                entries per row
+        1 byte: 1 if standard quantization tables in the remaining bytes
+                are packed (jpeg_format.pack_quant_tables)
+        varint  1 + position of the byte-count table in the remaining bytes,
+                or 0 if none was cut out; if one was: varint entries,
+                1 byte (1 = big-endian), varint entries per row
         varint  number of cut scans; per scan:
                   varint index of the scan among those parsed from the
                          remaining bytes, varint complete MCUs,
                   varint leftover bit count, leftover bits (big-endian bytes),
                   1 byte: bit 0 set if the scan ended with a lone 0xFF byte,
-                          bit 1 (JpegCodec4 only) if its Huffman tables are
-                          blanked in the remaining bytes and regenerated
+                          bit 1 if its Huffman tables are blanked in the
+                          remaining bytes and regenerated
         arithmetic-coded byte-count table (if any), then the coefficients of
         all cut scans (to the end)
 """
@@ -72,10 +71,20 @@ class ScanCut(object):
 
 
 class JpegCodec(Codec):
-    codec_id = 2
-    model_version = 1     # jpeg_model.code_scan version
-    count_table = False   # code a TIFF byte-count table with count_table_model
-    regenerate_tables = False  # leave out Huffman tables the coefficients determine
+    """Also leaves out what the rest of the file determines:
+      * the TIFF tile/strip byte-count table (if the data has one) is cut out
+        of the remaining bytes and coded as numbers by count_table_model
+        instead of by the inner byte model;
+      * the Huffman tables of a complete scan are not stored when they are
+        exactly the tables an optimizing encoder derives from the scan's own
+        symbol counts (libjpeg's "optimized Huffman tables", which TIFF
+        writers use per tile). They are zeroed in the remaining bytes, where
+        zeros cost almost nothing, and the decoder computes them again from
+        the decoded coefficients (jpeg_format.regenerated_tables);
+      * quantization tables that are the JPEG standard's tables scaled to a
+        quality 1..100 are stored as that quality
+        (jpeg_format.pack_quant_tables)."""
+    codec_id = 8
 
     def __init__(self, inner=None):
         # inner: ContextMixCodec for the bytes that are not JPEG scans
@@ -99,13 +108,11 @@ class JpegCodec(Codec):
         data = bytes(data)
         cuts = _find_cuts(data)
         rest = _cut_out(data, cuts)
-        quant_packed = False
-        if self.regenerate_tables:
-            rest = _blank_tables(rest, cuts)
-            packed = pack_quant_tables(rest)
-            quant_packed = packed != rest
-            rest = packed
-        table = find_count_table(rest) if self.count_table else None
+        rest = _blank_tables(rest, cuts)
+        packed = pack_quant_tables(rest)
+        quant_packed = packed != rest
+        rest = packed
+        table = find_count_table(rest)
         if table:
             table_pos, table_length, endian, width = table
             counts = list(struct.unpack_from("%s%dI" % (endian, table_length), rest, table_pos))
@@ -115,16 +122,14 @@ class JpegCodec(Codec):
         write_varint(out, len(rest))
         write_varint(out, len(inner_payload))
         out += inner_payload
-        if self.regenerate_tables:
-            out.append(1 if quant_packed else 0)
-        if self.count_table:
-            if table:
-                write_varint(out, table_pos + 1)
-                write_varint(out, table_length)
-                out.append(1 if endian == ">" else 0)
-                write_varint(out, width)
-            else:
-                write_varint(out, 0)
+        out.append(1 if quant_packed else 0)
+        if table:
+            write_varint(out, table_pos + 1)
+            write_varint(out, table_length)
+            out.append(1 if endian == ">" else 0)
+            write_varint(out, width)
+        else:
+            write_varint(out, 0)
         write_varint(out, len(cuts))
         for cut in cuts:
             write_varint(out, cut.index)
@@ -138,7 +143,7 @@ class JpegCodec(Codec):
                 code_counts(new_count_coder(encoder=encoder), counts, width)
             coder = BitCoder(encoder=encoder)
             for cut in cuts:
-                code_scan(coder, cut.info, cut.blocks, self.model_version)
+                code_scan(coder, cut.info, cut.blocks)
             out += encoder.finish()
         return bytes(out)
 
@@ -148,18 +153,14 @@ class JpegCodec(Codec):
         inner_length, pos = read_varint(payload, pos)
         rest = self.inner.decode(payload[pos:pos + inner_length], rest_length)
         pos += inner_length
-        quant_packed = False
-        if self.regenerate_tables:
-            quant_packed = payload[pos] == 1
+        quant_packed = payload[pos] == 1
+        pos += 1
+        table_pos, pos = read_varint(payload, pos)
+        if table_pos:
+            table_length, pos = read_varint(payload, pos)
+            endian = ">" if payload[pos] else "<"
             pos += 1
-        table_pos = 0
-        if self.count_table:
-            table_pos, pos = read_varint(payload, pos)
-            if table_pos:
-                table_length, pos = read_varint(payload, pos)
-                endian = ">" if payload[pos] else "<"
-                pos += 1
-                width, pos = read_varint(payload, pos)
+            width, pos = read_varint(payload, pos)
         cut_count, pos = read_varint(payload, pos)
         scans = []
         for _ in range(cut_count):
@@ -191,7 +192,7 @@ class JpegCodec(Codec):
         for index, mcus, _, _, _ in scans:
             info = infos[index]
             blocks = [[0] * 64 for _ in range(mcus * len(info.block_layout()))]
-            code_scan(coder, info, blocks, self.model_version)
+            code_scan(coder, info, blocks)
             all_blocks.append(blocks)
         if any(flags & 2 for _, _, _, _, flags in scans):
             # Put the blanked Huffman tables back, then read the headers again.
@@ -209,56 +210,6 @@ class JpegCodec(Codec):
             last = info.start
         out += rest[last:]
         return bytes(out)
-
-
-class JpegCodec2(JpegCodec):
-    """Same container, coefficient model version 2 (more contexts for the
-    magnitude size and the sign of interior coefficients; ~0.15 s slower
-    per direction on 64 KB)."""
-    codec_id = 4
-    model_version = 2
-
-    def describe(self):
-        return "jpeg2[%s]" % self.inner.describe()
-
-
-class JpegCodec3(JpegCodec):
-    """Same container, coefficient model version 3 (sharper position
-    statistics for the interior zero flags and the edge sizes and mantissas;
-    about 8% slower than version 2)."""
-    codec_id = 5
-    model_version = 3
-
-    def describe(self):
-        return "jpeg3[%s]" % self.inner.describe()
-
-
-class JpegCodec3Counts(JpegCodec3):
-    """JpegCodec3, plus the TIFF tile/strip byte-count table (if the data has
-    one) cut out of the remaining bytes and coded as numbers by
-    count_table_model instead of by the inner byte model."""
-    codec_id = 6
-    count_table = True
-
-    def describe(self):
-        return "jpeg3c[%s]" % self.inner.describe()
-
-
-class JpegCodec4(JpegCodec3Counts):
-    """JpegCodec3Counts, plus: the Huffman tables of a complete scan are not
-    stored when they are exactly the tables an optimizing encoder derives
-    from the scan's own symbol counts (libjpeg's "optimized Huffman tables",
-    which TIFF writers use per tile). They are zeroed in the remaining
-    bytes, where zeros cost almost nothing, and the decoder computes them
-    again from the decoded coefficients (jpeg_format.regenerated_tables).
-    Quantization tables that are the JPEG standard's tables scaled to a
-    quality 1..100 are stored as that quality
-    (jpeg_format.pack_quant_tables)."""
-    codec_id = 8
-    regenerate_tables = True
-
-    def describe(self):
-        return "jpeg4[%s]" % self.inner.describe()
 
 
 # ---- Functions ---- #

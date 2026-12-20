@@ -7,7 +7,7 @@ Description:
     the TIFF tile-offset transform. Synthetic baseline JPEGs are built here
     with jpeg_format.huffman_encode, so no image library is needed. Every test
     checks the exact round trip, including truncated and damaged scans,
-    which must fall back safely. Also the parts JpegCodec4 leaves out of the
+    which must fall back safely. Also the parts the codec leaves out of the
     file: optimized Huffman tables (regenerated from the coefficients) and
     standard quantization tables (stored as their quality).
     Run with:  uv run python -m unittest tests.test_jpeg -v
@@ -28,8 +28,7 @@ from count_table_model import code_counts, new_coder  # noqa: E402
 from decode import decode  # noqa: E402
 from encode import encode  # noqa: E402
 from factory import Plan, pack, unpack  # noqa: E402
-from jpeg_codec import (JpegCodec, JpegCodec2, JpegCodec3, JpegCodec3Counts,  # noqa: E402
-                        JpegCodec4, _blank_tables, _cut_out, _find_cuts)
+from jpeg_codec import JpegCodec, _blank_tables, _cut_out, _find_cuts  # noqa: E402
 from jpeg_format import (ZIGZAG, HuffTable, ScanInfo, huffman_encode,  # noqa: E402
                          optimal_table, pack_quant_tables, parse_streams, regenerated_tables,
                          scaled_quant_table, stuff, unpack_quant_tables)
@@ -47,17 +46,12 @@ SAMPLE3 = os.path.join(ROOT, "data", "Samp3.bin")
 # ---- Classes ---- #
 
 class JpegRoundTrip(unittest.TestCase):
-    def codec_roundtrip(self, data, codec_classes=(JpegCodec, JpegCodec2, JpegCodec3,
-                                                   JpegCodec3Counts, JpegCodec4)):
-        """Round trip through each codec class; returns the packed sizes."""
-        sizes = []
-        for codec_class in codec_classes:
-            plan = Plan(codec_class())
-            packed = pack(plan, len(data), plan.apply(data))
-            decoded_plan, length, payload, _ = unpack(packed)
-            self.assertEqual(decoded_plan.undo(payload, length), data)
-            sizes.append(len(packed))
-        return sizes
+    def codec_roundtrip(self, data):
+        """Round trip through JpegCodec."""
+        plan = Plan(JpegCodec())
+        packed = pack(plan, len(data), plan.apply(data))
+        decoded_plan, length, payload, _ = unpack(packed)
+        self.assertEqual(decoded_plan.undo(payload, length), data)
 
     def test_synthetic_color(self):
         data = b"prefix bytes" + make_jpeg(48, 40, color=True, seed=1) + b"suffix"
@@ -102,7 +96,7 @@ class JpegRoundTrip(unittest.TestCase):
             data = f.read()
         # cuts inside the byte-count table, the JPEG headers and the scans
         for cut in (1000, 3001, 12000, 61500, 61600, len(data) - 1):
-            self.codec_roundtrip(data[:cut], (JpegCodec3Counts, JpegCodec4))
+            self.codec_roundtrip(data[:cut])
 
     def test_sample3_tables_are_regenerated(self):
         # The first tile of the course sample is complete and was written
@@ -128,13 +122,11 @@ class JpegRoundTrip(unittest.TestCase):
             rest = _cut_out(data, cuts)
             self.assertNotEqual(_blank_tables(rest, cuts), rest)
             self.assertTrue(cuts[0].regenerated)
-            with_tables, without_tables = self.codec_roundtrip(
-                data, (JpegCodec3Counts, JpegCodec4))
-            self.assertLess(without_tables, with_tables)
+            self.codec_roundtrip(data)
             # a truncated scan no longer has the counts the tables came from
             start = parse_streams(data)[0].start
             for cut in range(start + 5, len(data), 11):
-                self.codec_roundtrip(data[:cut], (JpegCodec4,))
+                self.codec_roundtrip(data[:cut])
         # tables that are not the optimal ones stay as they are
         data = make_jpeg(40, 32, color=True, seed=11)
         cuts = _find_cuts(data)
@@ -158,8 +150,7 @@ class JpegRoundTrip(unittest.TestCase):
         self.assertEqual(len(packed), len(data))
         self.assertEqual(packed.count(0), data.count(0) + 63)
         self.assertEqual(unpack_quant_tables(packed), data)
-        with_table, as_quality = self.codec_roundtrip(data, (JpegCodec3Counts, JpegCodec4))
-        self.assertLess(as_quality, with_table)
+        self.codec_roundtrip(data)
         # a table that is not a scaled standard table is left alone
         other = make_jpeg(32, 32, color=True, seed=15)
         self.assertEqual(pack_quant_tables(other), other)
@@ -189,7 +180,7 @@ class JpegRoundTrip(unittest.TestCase):
         header += struct.pack("<8I", *counts)
         data = bytes(header) + jpeg
         for cut in (len(data), 140, 150):
-            self.codec_roundtrip(data[:cut], (JpegCodec3Counts, JpegCodec4))
+            self.codec_roundtrip(data[:cut])
 
 
 class OptimalHuffmanTable(unittest.TestCase):
