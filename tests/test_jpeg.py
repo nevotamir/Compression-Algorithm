@@ -7,7 +7,9 @@ Description:
     the TIFF tile-offset transform. Synthetic baseline JPEGs are built here
     with jpeg_format.huffman_encode, so no image library is needed. Every test
     checks the exact round trip, including truncated and damaged scans,
-    which must fall back safely.
+    which must fall back safely. Also the parts JpegCodec4 leaves out of the
+    file: optimized Huffman tables (regenerated from the coefficients) and
+    standard quantization tables (stored as their quality).
     Run with:  uv run python -m unittest tests.test_jpeg -v
 """
 
@@ -27,8 +29,10 @@ from decode import decode  # noqa: E402
 from encode import encode  # noqa: E402
 from factory import Plan, pack, unpack  # noqa: E402
 from jpeg_codec import (JpegCodec, JpegCodec2, JpegCodec3, JpegCodec3Counts,  # noqa: E402
-                        _find_cuts)
-from jpeg_format import ZIGZAG, huffman_encode, parse_streams, stuff  # noqa: E402
+                        JpegCodec4, _blank_tables, _cut_out, _find_cuts)
+from jpeg_format import (ZIGZAG, HuffTable, ScanInfo, huffman_encode,  # noqa: E402
+                         optimal_table, pack_quant_tables, parse_streams, regenerated_tables,
+                         scaled_quant_table, stuff, unpack_quant_tables)
 from rangecoder import BinaryDecoder, BinaryEncoder  # noqa: E402
 from tiff_transform import TiffOffsetsTransform  # noqa: E402
 
@@ -44,12 +48,16 @@ SAMPLE3 = os.path.join(ROOT, "data", "Samp3.bin")
 
 class JpegRoundTrip(unittest.TestCase):
     def codec_roundtrip(self, data, codec_classes=(JpegCodec, JpegCodec2, JpegCodec3,
-                                                   JpegCodec3Counts)):
+                                                   JpegCodec3Counts, JpegCodec4)):
+        """Round trip through each codec class; returns the packed sizes."""
+        sizes = []
         for codec_class in codec_classes:
             plan = Plan(codec_class())
             packed = pack(plan, len(data), plan.apply(data))
             decoded_plan, length, payload, _ = unpack(packed)
             self.assertEqual(decoded_plan.undo(payload, length), data)
+            sizes.append(len(packed))
+        return sizes
 
     def test_synthetic_color(self):
         data = b"prefix bytes" + make_jpeg(48, 40, color=True, seed=1) + b"suffix"
@@ -94,7 +102,77 @@ class JpegRoundTrip(unittest.TestCase):
             data = f.read()
         # cuts inside the byte-count table, the JPEG headers and the scans
         for cut in (1000, 3001, 12000, 61500, 61600, len(data) - 1):
-            self.codec_roundtrip(data[:cut], (JpegCodec3Counts,))
+            self.codec_roundtrip(data[:cut], (JpegCodec3Counts, JpegCodec4))
+
+    def test_sample3_tables_are_regenerated(self):
+        # The first tile of the course sample is complete and was written
+        # with optimized Huffman tables: all its tables must come out of the
+        # coefficients exactly as they are in the file.
+        if not os.path.exists(SAMPLE3):
+            self.skipTest("no Samp3.bin in data/")
+        with open(SAMPLE3, "rb") as f:
+            data = f.read()
+        cuts = _find_cuts(data)
+        rest = _cut_out(data, cuts)
+        blanked = _blank_tables(rest, cuts)
+        self.assertTrue(cuts[0].regenerated)
+        self.assertFalse(cuts[1].regenerated)  # truncated tile
+        self.assertEqual(len(blanked), len(rest))
+        self.assertGreater(blanked.count(0), rest.count(0) + 100)
+        self.assertNotEqual(pack_quant_tables(blanked), blanked)
+
+    def test_optimized_tables_left_out(self):
+        for color in (False, True):
+            data = b"head" + make_jpeg(40, 32, color=color, seed=11, optimized=True) + b"tail"
+            cuts = _find_cuts(data)
+            rest = _cut_out(data, cuts)
+            self.assertNotEqual(_blank_tables(rest, cuts), rest)
+            self.assertTrue(cuts[0].regenerated)
+            with_tables, without_tables = self.codec_roundtrip(
+                data, (JpegCodec3Counts, JpegCodec4))
+            self.assertLess(without_tables, with_tables)
+            # a truncated scan no longer has the counts the tables came from
+            start = parse_streams(data)[0].start
+            for cut in range(start + 5, len(data), 11):
+                self.codec_roundtrip(data[:cut], (JpegCodec4,))
+        # tables that are not the optimal ones stay as they are
+        data = make_jpeg(40, 32, color=True, seed=11)
+        cuts = _find_cuts(data)
+        rest = _cut_out(data, cuts)
+        self.assertEqual(_blank_tables(rest, cuts), rest)
+        self.assertFalse(cuts[0].regenerated)
+
+    def test_two_scans_with_optimized_tables(self):
+        data = (make_jpeg(24, 16, color=False, seed=12, optimized=True)
+                + make_jpeg(32, 32, color=True, seed=13, optimized=True, quality=60)
+                + make_jpeg(16, 16, color=True, seed=14))
+        self.assertEqual(len(_find_cuts(data)), 3)
+        self.codec_roundtrip(data)
+
+    def test_standard_quant_tables(self):
+        self.assertEqual(scaled_quant_table(0, 75)[:7], bytes([8, 6, 6, 7, 6, 5, 8]))
+        self.assertEqual(scaled_quant_table(1, 50)[:4], bytes([17, 18, 18, 24]))
+        self.assertEqual(scaled_quant_table(0, 100), bytes([1]) * 64)
+        data = make_jpeg(32, 32, color=True, seed=15, quality=75)
+        packed = pack_quant_tables(data)
+        self.assertEqual(len(packed), len(data))
+        self.assertEqual(packed.count(0), data.count(0) + 63)
+        self.assertEqual(unpack_quant_tables(packed), data)
+        with_table, as_quality = self.codec_roundtrip(data, (JpegCodec3Counts, JpegCodec4))
+        self.assertLess(as_quality, with_table)
+        # a table that is not a scaled standard table is left alone
+        other = make_jpeg(32, 32, color=True, seed=15)
+        self.assertEqual(pack_quant_tables(other), other)
+        # A table that already looks like a packed one cannot be told apart
+        # from a real packed table, so nothing is packed then.
+        fake = bytearray(make_jpeg(32, 32, color=True, seed=16, quality=40))
+        spans = []
+        parse_streams(bytes(fake), spans)
+        fake[spans[0]:spans[0] + 64] = bytes([0, 30]) + bytes(62)
+        fake = bytes(fake) + data
+        self.assertEqual(pack_quant_tables(fake), fake)
+        self.codec_roundtrip(fake)
+
 
     def test_tiff_with_count_table(self):
         jpeg = make_jpeg(32, 32, color=True, seed=9)
@@ -111,8 +189,44 @@ class JpegRoundTrip(unittest.TestCase):
         header += struct.pack("<8I", *counts)
         data = bytes(header) + jpeg
         for cut in (len(data), 140, 150):
-            self.codec_roundtrip(data[:cut], (JpegCodec3Counts,))
+            self.codec_roundtrip(data[:cut], (JpegCodec3Counts, JpegCodec4))
 
+
+class OptimalHuffmanTable(unittest.TestCase):
+    def check(self, counts):
+        table = optimal_table(counts)
+        lengths, symbols = list(table[:16]), list(table[16:])
+        used = [symbol for symbol in range(256) if counts[symbol]]
+        self.assertEqual(sorted(symbols), used)
+        self.assertEqual(sum(lengths), len(used))
+        # a prefix code with the all-ones code word left unused
+        kraft = sum(count * 2.0 ** -(length + 1) for length, count in enumerate(lengths))
+        self.assertLess(kraft, 1.0)
+        HuffTable(lengths, symbols)  # raises if the code is not valid
+        return lengths, symbols
+
+    def test_shapes(self):
+        rng = random.Random(17)
+        counts = [0] * 256
+        counts[5] = 9
+        self.assertEqual(self.check(counts), ([1] + [0] * 15, [5]))
+        counts[7] = 9
+        # equal counts: the larger symbol is merged first and gets the longer code
+        self.assertEqual(self.check(counts)[1], [5, 7])
+        for _ in range(20):
+            counts = [rng.randrange(1, 1 << rng.randrange(1, 16)) if rng.random() < 0.3 else 0
+                      for _ in range(256)]
+            counts[0] = 1 + rng.randrange(100)
+            self.check(counts)
+
+    def test_lengths_limited_to_16(self):
+        counts = [0] * 256
+        count, next_count = 1, 1
+        for symbol in range(30):  # Fibonacci counts: a 30 level deep tree
+            counts[symbol] = count
+            count, next_count = next_count, count + next_count
+        lengths, _ = self.check(counts)
+        self.assertGreater(lengths[15], 0)
 
 class CountTable(unittest.TestCase):
     def roundtrip(self, values, width):
@@ -165,20 +279,19 @@ class TiffOffsets(unittest.TestCase):
 
 # ---- Functions ---- #
 
-def _dht(tc, th, symbols, length):
-    counts = [0] * 16
-    counts[length - 1] = len(symbols)
-    body = bytes([(tc << 4) | th]) + bytes(counts) + bytes(symbols)
-    return b"\xff\xc4" + struct.pack(">H", len(body) + 2) + body
-
-
-def make_jpeg(width, height, color, seed):
-    """A valid baseline JPEG with random sparse coefficients."""
-    from jpeg_format import ScanInfo, HuffTable
+def make_jpeg(width, height, color, seed, optimized=False, quality=None):
+    """A valid baseline JPEG with random sparse coefficients. ``optimized``:
+    with the Huffman tables an optimizing encoder makes for these
+    coefficients instead of fixed ones; ``quality``: with the standard
+    luminance quantization table at that quality instead of a random one."""
     rng = random.Random(seed)
     dc = HuffTable([0, 0, 0, 12] + [0] * 12, DC_SYMBOLS)
     ac = HuffTable([0] * 7 + [len(AC_SYMBOLS)] + [0] * 8, AC_SYMBOLS)
     quantization = [rng.randrange(1, 40) for _ in range(64)]
+    if quality:
+        scaled = scaled_quant_table(0, quality)
+        for k in range(64):
+            quantization[ZIGZAG[k]] = scaled[k]
     if color:
         sampling = [(2, 2), (1, 1), (1, 1)]
     else:
@@ -197,6 +310,13 @@ def make_jpeg(width, height, color, seed):
             if rng.random() < 0.6 / k ** 0.5:
                 block[ZIGZAG[k]] = rng.choice((-1, 1)) * rng.randrange(1, 60 // k + 2)
         blocks.append(block)
+    tables = [bytes([0, 0, 0, 12] + [0] * 12) + bytes(DC_SYMBOLS),
+              bytes([0] * 7 + [len(AC_SYMBOLS)] + [0] * 8) + bytes(AC_SYMBOLS)]
+    if optimized:
+        tables = [content for _, content in regenerated_tables(blocks, info)]
+        dc, ac = [HuffTable(list(content[:16]), list(content[16:])) for content in tables]
+        info = ScanInfo(0, 0, [(h, v, quantization, dc, ac) for h, v in sampling],
+                        mcus_per_row, mcu_rows)
     coded, nbits = huffman_encode(blocks, info)
     pad = (-nbits) & 7
     value = (int.from_bytes(coded, "big") >> (len(coded) * 8 - nbits) << pad) | ((1 << pad) - 1)
@@ -209,7 +329,9 @@ def make_jpeg(width, height, color, seed):
     for i, (h, v) in enumerate(sampling):
         sof += bytes([i + 1, (h << 4) | v, 0])
     out += b"\xff\xc0" + struct.pack(">H", len(sof) + 2) + sof
-    out += _dht(0, 0, DC_SYMBOLS, 4) + _dht(1, 0, AC_SYMBOLS, 8)
+    for table_class, content in enumerate(tables):
+        out += (b"\xff\xc4" + struct.pack(">H", len(content) + 3)
+                + bytes([table_class << 4]) + content)
     sos = bytes([len(sampling)]) + b"".join(bytes([i + 1, 0x00]) for i in range(len(sampling)))
     sos += b"\x00\x3f\x00"
     out += b"\xff\xda" + struct.pack(">H", len(sos) + 2) + sos

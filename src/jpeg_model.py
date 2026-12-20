@@ -14,11 +14,17 @@ Description:
          are seen: a zero flag, then the magnitude (bit length in unary, then
          the lower bits) and the sign;
       3. the first row and first column ("edges"). The interior is known now,
-         so assuming the image is continuous across the block border gives a
+         so assuming the image is smooth across the block border gives a
          numeric prediction of each edge coefficient from the neighbouring
-         block (Lepton's edge prediction, via 1-D DCT profiles). Its size and
-         sign are used as contexts;
+         block (Lepton-style edge prediction, via 1-D DCT profiles). Its size
+         and sign are used as contexts;
       4. the DC value, predicted the same way from both borders.
+
+    Smooth across the border means: extrapolate the neighbour's last two
+    pixel rows (or columns) linearly to the border, do the same with this
+    block's first two, and ask that both meet. Only the two-row slope makes
+    this better than simply asking the edge pixels to be equal: on the course
+    JPEG sample the coefficients take ~1.3% fewer bytes.
     Contexts use the neighbouring blocks above and to the left, the position
     in the block and what was already coded in this block. Two or three
     contexts per decision are combined by a small logistic mixer.
@@ -50,15 +56,22 @@ INTERIOR = tuple((k, ZIGZAG[k]) for k in range(1, 64)
                  if ZIGZAG[k] >> 3 and ZIGZAG[k] & 7)
 INTERIOR_NATURAL = tuple(natural for _, natural in INTERIOR)
 
-# Edge prediction weights, scaled by 4096: a 1-D DCT basis function of
-# frequency w evaluated at the block border, for the neighbouring block
-# (whose border is on its far side, hence the alternating sign) and for the
-# current block.
+# Edge prediction weights, scaled by 4096. _basis(y, w) is the 1-D DCT basis
+# function w at pixel row y (up to a constant factor). A profile weighted by
+# 1.5 * row 7 - 0.5 * row 6 is the neighbour's pixel row extrapolated half a
+# pixel to the border; 1.5 * row 0 - 0.5 * row 1 does the same for this block.
+# Dividing by the DC basis (1/sqrt 2) turns pixel units into DC units.
 _ROOT_HALF = 1 / math.sqrt(2)
-_COSINES = [math.cos(w * math.pi / 16) for w in range(8)]
-NEIGHBOUR_WEIGHTS = [4096] + [int(round(4096 * (-1) ** w * _COSINES[w] / _ROOT_HALF))
-                              for w in range(1, 8)]
-CURRENT_WEIGHTS = [0] + [int(round(4096 * _COSINES[w] / _ROOT_HALF)) for w in range(1, 8)]
+
+
+def _basis(y, w):
+    return (_ROOT_HALF if w == 0 else 1.0) * math.cos((2 * y + 1) * w * math.pi / 16)
+
+
+NEIGHBOUR_WEIGHTS = [int(round(4096 * (1.5 * _basis(7, w) - 0.5 * _basis(6, w)) / _ROOT_HALF))
+                     for w in range(8)]
+CURRENT_WEIGHTS = [0] + [int(round(4096 * (1.5 * _basis(0, w) - 0.5 * _basis(1, w)) / _ROOT_HALF))
+                         for w in range(1, 8)]
 
 # Counter tables, all in one list: name -> size; offsets assigned below.
 # "size" is the bit length of a magnitude, "mantissa" its lower bits.

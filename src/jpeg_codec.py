@@ -26,14 +26,19 @@ Description:
     Payload:
         varint  length of the remaining bytes
         varint  length of the inner codec payload, then that payload
-        (JpegCodec3Counts only) varint 1 + position of the byte-count table
-                in the remaining bytes, or 0 if none was cut out; if one was:
-                varint entries, 1 byte (1 = big-endian), varint entries per row
+        (JpegCodec4 only) 1 byte: 1 if standard quantization tables in
+                the remaining bytes are packed (jpeg_format.pack_quant_tables)
+        (JpegCodec3Counts and later) varint 1 + position of the byte-count
+                table in the remaining bytes, or 0 if none was cut out; if
+                one was: varint entries, 1 byte (1 = big-endian), varint
+                entries per row
         varint  number of cut scans; per scan:
                   varint index of the scan among those parsed from the
                          remaining bytes, varint complete MCUs,
                   varint leftover bit count, leftover bits (big-endian bytes),
-                  1 byte: 1 if the scan ended with a lone 0xFF byte
+                  1 byte: bit 0 set if the scan ended with a lone 0xFF byte,
+                          bit 1 (JpegCodec4 only) if its Huffman tables are
+                          blanked in the remaining bytes and regenerated
         arithmetic-coded byte-count table (if any), then the coefficients of
         all cut scans (to the end)
 """
@@ -47,7 +52,8 @@ from cm_codec import ORDER, ContextMixCodec
 from codec_base import Codec
 from count_table_model import code_counts
 from count_table_model import new_coder as new_count_coder
-from jpeg_format import destuff, huffman_decode, huffman_encode, parse_streams, stuff
+from jpeg_format import (destuff, huffman_decode, huffman_encode, pack_quant_tables,
+                         parse_streams, regenerated_tables, stuff, unpack_quant_tables)
 from jpeg_model import BitCoder, code_scan
 from rangecoder import BinaryDecoder, BinaryEncoder
 from tiff_transform import find_count_table
@@ -62,13 +68,14 @@ class ScanCut(object):
     """One scan cut out of the input: where it was, its coefficients, and the
     bits after its last complete MCU, kept as they are."""
     __slots__ = ("index", "info", "start", "end", "blocks", "mcus", "tail_bit_count",
-                 "tail", "lone_ff")
+                 "tail", "lone_ff", "regenerated")
 
 
 class JpegCodec(Codec):
     codec_id = 2
     model_version = 1     # jpeg_model.code_scan version
     count_table = False   # code a TIFF byte-count table with count_table_model
+    regenerate_tables = False  # leave out Huffman tables the coefficients determine
 
     def __init__(self, inner=None):
         # inner: ContextMixCodec for the bytes that are not JPEG scans
@@ -92,6 +99,12 @@ class JpegCodec(Codec):
         data = bytes(data)
         cuts = _find_cuts(data)
         rest = _cut_out(data, cuts)
+        quant_packed = False
+        if self.regenerate_tables:
+            rest = _blank_tables(rest, cuts)
+            packed = pack_quant_tables(rest)
+            quant_packed = packed != rest
+            rest = packed
         table = find_count_table(rest) if self.count_table else None
         if table:
             table_pos, table_length, endian, width = table
@@ -102,6 +115,8 @@ class JpegCodec(Codec):
         write_varint(out, len(rest))
         write_varint(out, len(inner_payload))
         out += inner_payload
+        if self.regenerate_tables:
+            out.append(1 if quant_packed else 0)
         if self.count_table:
             if table:
                 write_varint(out, table_pos + 1)
@@ -116,7 +131,7 @@ class JpegCodec(Codec):
             write_varint(out, cut.mcus)
             write_varint(out, cut.tail_bit_count)
             out += cut.tail.to_bytes((cut.tail_bit_count + 7) >> 3, "big")
-            out.append(1 if cut.lone_ff else 0)
+            out.append((1 if cut.lone_ff else 0) | (2 if cut.regenerated else 0))
         if cuts or table:
             encoder = BinaryEncoder()
             if table:
@@ -133,6 +148,10 @@ class JpegCodec(Codec):
         inner_length, pos = read_varint(payload, pos)
         rest = self.inner.decode(payload[pos:pos + inner_length], rest_length)
         pos += inner_length
+        quant_packed = False
+        if self.regenerate_tables:
+            quant_packed = payload[pos] == 1
+            pos += 1
         table_pos = 0
         if self.count_table:
             table_pos, pos = read_varint(payload, pos)
@@ -150,11 +169,11 @@ class JpegCodec(Codec):
             tail_byte_count = (tail_bit_count + 7) >> 3
             tail = int.from_bytes(payload[pos:pos + tail_byte_count], "big")
             pos += tail_byte_count
-            lone_ff = payload[pos]
+            flags = payload[pos]
             pos += 1
-            scans.append((index, mcus, tail_bit_count, tail, lone_ff))
+            scans.append((index, mcus, tail_bit_count, tail, flags))
         if not cut_count and not table_pos:
-            return rest
+            return unpack_quant_tables(rest) if quant_packed else rest
         decoder = BinaryDecoder(payload, pos)
         if table_pos:
             counts = [0] * table_length
@@ -162,23 +181,31 @@ class JpegCodec(Codec):
             table_pos -= 1
             rest = (rest[:table_pos] + struct.pack("%s%dI" % (endian, table_length), *counts)
                     + rest[table_pos:])
+        if quant_packed:
+            rest = unpack_quant_tables(rest)
         if not cut_count:
             return rest
         infos = parse_streams(rest)
-        cuts = []
-        for index, mcus, tail_bit_count, tail, lone_ff in scans:
+        all_blocks = []
+        coder = BitCoder(decoder=decoder)
+        for index, mcus, _, _, _ in scans:
             info = infos[index]
             blocks = [[0] * 64 for _ in range(mcus * len(info.block_layout()))]
-            cuts.append((info, blocks, tail_bit_count, tail, lone_ff))
-        coder = BitCoder(decoder=decoder)
-        for info, blocks, _, _, _ in cuts:
             code_scan(coder, info, blocks, self.model_version)
+            all_blocks.append(blocks)
+        if any(flags & 2 for _, _, _, _, flags in scans):
+            # Put the blanked Huffman tables back, then read the headers again.
+            regenerated = [scans[k][0] for k in range(cut_count) if scans[k][4] & 2]
+            rest = _restore_tables(rest, infos, regenerated,
+                                   [all_blocks[k] for k in range(cut_count) if scans[k][4] & 2])
+            infos = parse_streams(rest)
         out = bytearray()
         last = 0
-        for info, blocks, tail_bit_count, tail, lone_ff in cuts:
+        for (index, _, tail_bit_count, tail, flags), blocks in zip(scans, all_blocks):
+            info = infos[index]
             # In the rest, every cut scan is an empty span at info.start.
             out += rest[last:info.start]
-            out += _rebuild_scan(blocks, info, tail_bit_count, tail, lone_ff)
+            out += _rebuild_scan(blocks, info, tail_bit_count, tail, flags & 1)
             last = info.start
         out += rest[last:]
         return bytes(out)
@@ -217,7 +244,78 @@ class JpegCodec3Counts(JpegCodec3):
         return "jpeg3c[%s]" % self.inner.describe()
 
 
+class JpegCodec4(JpegCodec3Counts):
+    """JpegCodec3Counts, plus: the Huffman tables of a complete scan are not
+    stored when they are exactly the tables an optimizing encoder derives
+    from the scan's own symbol counts (libjpeg's "optimized Huffman tables",
+    which TIFF writers use per tile). They are zeroed in the remaining
+    bytes, where zeros cost almost nothing, and the decoder computes them
+    again from the decoded coefficients (jpeg_format.regenerated_tables).
+    Quantization tables that are the JPEG standard's tables scaled to a
+    quality 1..100 are stored as that quality
+    (jpeg_format.pack_quant_tables)."""
+    codec_id = 8
+    regenerate_tables = True
+
+    def describe(self):
+        return "jpeg4[%s]" % self.inner.describe()
+
+
 # ---- Functions ---- #
+
+def _blank_tables(rest, cuts):
+    """Zero the Huffman tables that ``regenerated_tables`` reproduces from
+    the coefficients, for every complete cut scan whose tables all qualify;
+    sets cut.regenerated. A table qualifies if it is the last one of its
+    DHT segment (a blank table has no counts, so only the segment tells its
+    length). The result is checked by doing what the decoder will do; if
+    that does not give back ``rest``, nothing is blanked."""
+    blanked = bytearray(rest)
+    for cut in cuts:
+        cut.regenerated = False
+        info = cut.info
+        if cut.mcus != info.mcus_per_row * info.mcu_rows:
+            continue  # truncated scan: the counts are not those the encoder saw
+        tables = regenerated_tables(cut.blocks, info)
+        if all(content is not None and table.start >= 0
+               and table.start + table.length == table.segment_end
+               and rest[table.start:table.start + table.length] == content
+               for table, content in tables):
+            cut.regenerated = True
+            for table, _ in tables:
+                blanked[table.start:table.start + table.length] = bytes(table.length)
+    chosen = [cut for cut in cuts if cut.regenerated]
+    if not chosen:
+        return rest
+    blanked = bytes(blanked)
+    try:
+        infos = parse_streams(blanked)
+        restored = _restore_tables(blanked, infos, [cut.index for cut in chosen],
+                                   [cut.blocks for cut in chosen])
+        same = restored == rest and all(
+            infos[cut.index].start == cut.info.start
+            and infos[cut.index].block_layout() == cut.info.block_layout() for cut in cuts)
+    except (ValueError, IndexError):
+        same = False
+    if not same:
+        for cut in cuts:
+            cut.regenerated = False
+        return rest
+    return blanked
+
+
+def _restore_tables(rest, infos, indexes, block_lists):
+    """Decoder side of ``_blank_tables``: write the regenerated tables of the
+    scans ``indexes`` (their coefficients in ``block_lists``) over the
+    blanked ones. ``infos``: parse_streams(rest)."""
+    restored = bytearray(rest)
+    for index, blocks in zip(indexes, block_lists):
+        for table, content in regenerated_tables(blocks, infos[index]):
+            if content is None or table.start < 0 or len(content) != table.length:
+                raise ValueError("corrupt JPEG payload")
+            restored[table.start:table.start + table.length] = content
+    return bytes(restored)
+
 
 def _rebuild_scan(blocks, info, tail_bit_count, tail, lone_ff):
     """The original bytes of a cut scan: Huffman-coded blocks, then the tail
@@ -272,6 +370,7 @@ def _prepare(data, info):
     cut.tail_bit_count = bit_count - used
     cut.tail = whole & ((1 << cut.tail_bit_count) - 1)
     cut.lone_ff = lone_ff
+    cut.regenerated = False
     return cut
 
 
