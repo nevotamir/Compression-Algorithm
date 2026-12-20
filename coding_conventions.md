@@ -43,8 +43,8 @@ How to fill it in:
   2. `Constants`: module-level constants.
   3. `Classes`: class definitions.
   4. `Functions`: module-level functions.
-- Code goes under the banner it belongs to. Keep a banner even if its section
-  is empty, so every file has the same shape.
+- Code goes under the banner it belongs to. Leave out the banner of a section
+  that has nothing in it.
 
 ## 2. Suggested conventions
 

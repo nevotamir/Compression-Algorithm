@@ -14,11 +14,6 @@ Description:
     exact same object from the encoded bytes alone (see ``factory.py``).
 """
 
-# ---- Imports ---- #
-
-
-# ---- Constants ---- #
-
 
 # ---- Classes ---- #
 
@@ -66,6 +61,3 @@ class Codec(Component):
     def decode(self, payload, n):
         """Compressed payload -> the original ``n`` bytes."""
         raise NotImplementedError
-
-
-# ---- Functions ---- #

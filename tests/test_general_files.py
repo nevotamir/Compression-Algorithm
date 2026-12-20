@@ -47,7 +47,5 @@ class GeneralFilesTest(unittest.TestCase):
                 self.assertLessEqual(len(encoded), len(data) + GROW_SLACK)
 
 
-# ---- Functions ---- #
-
 if __name__ == "__main__":
     unittest.main()

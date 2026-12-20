@@ -26,7 +26,7 @@ Goal: the smallest possible compressed output on the four course sample files.
 - Whether third-party libraries (numpy, zstandard, ...) or stdlib `lzma`/`zlib`/`bz2` are allowed is not stated. Until confirmed, keep `encode.py`/`decode.py` pure stdlib and do not rely on built-in compressors for the final submission.
 
 ## Coding conventions
-- Follow [coding_conventions.md](coding_conventions.md): every `.py` file starts from the header template there (docstring with Author / Date / Description, then `Imports` / `Constants` / `Classes` / `Functions` banners).
+- Follow [coding_conventions.md](coding_conventions.md): every `.py` file starts from the header template there (docstring with Author / Date / Description, then `Imports` / `Constants` / `Classes` / `Functions` banners; a banner whose section is empty is left out).
 
 ## Architecture (src/)
 - `encode.py`: strips the course .mat header if it matches `mat_template` (stores only the ~5 differing timestamp bytes), `analysis.choose_plan` picks a plan for the body, `factory.pack` writes it into the header (1 byte if it is a preset), raw fallback if not smaller.

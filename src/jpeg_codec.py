@@ -58,9 +58,6 @@ from rangecoder import BinaryDecoder, BinaryEncoder
 from tiff_transform import find_count_table
 
 
-# ---- Constants ---- #
-
-
 # ---- Classes ---- #
 
 class ScanCut(object):

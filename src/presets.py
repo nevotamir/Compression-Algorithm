@@ -30,9 +30,6 @@ from tree_cm import INDIRECT, PRIMER_FAST, TreeContextMixCodec
 APM_ORDER1_FAST = 6 + 16  # APM with learning rate 1/64, partial and previous byte as context
 
 
-# ---- Classes ---- #
-
-
 # ---- Functions ---- #
 
 def tree_text_plan(primer):
