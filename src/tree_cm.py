@@ -47,9 +47,10 @@ import heapq
 from array import array
 
 from bitio import read_varint, write_varint
-from cm_codec import (MASK64, HASH_MUL, MATCH, ORDER, WORD, apm_rows, compile_kernel,
-                      context_hash_lines, describe_contexts, logistic_tables, read_context,
-                      range_coder_shift_lines, word_update_lines, write_context)
+from cm_codec import (MASK64, HASH_MUL, MATCH, ORDER, WORD, apm_rows, clamp_final_lines,
+                      compile_kernel, context_hash_lines, describe_contexts, logistic_tables,
+                      mix_lines, range_coder_shift_lines, read_context, word_update_lines,
+                      write_context)
 from codec_base import Codec
 from primer import PRIMERS
 from rangecoder import BinaryDecoder, BinaryEncoder
@@ -81,17 +82,13 @@ MATCH_BUCKETS = 64       # adaptive confidence per match length bucket
 # one is dropped.
 HISTORY_BITS = 8
 HISTORY_RATE = 5
-HISTORY_NEXT = [0] * (4 << HISTORY_BITS)
-HISTORY_INIT = [1 << 15] * (2 << HISTORY_BITS)
-for _history in range(1, 2 << HISTORY_BITS):
-    _bit_count = _history.bit_length() - 1
-    _one_count = bin(_history).count("1") - 1
-    HISTORY_INIT[_history] = (10 * _one_count + 4) * 65535 // (10 * _bit_count + 8)
-for _extended in range(2, 4 << HISTORY_BITS):
-    if _extended < (2 << HISTORY_BITS):
-        HISTORY_NEXT[_extended] = _extended
-    else:
-        HISTORY_NEXT[_extended] = (_extended & ((1 << HISTORY_BITS) - 1)) | (1 << HISTORY_BITS)
+# A history's ones and bits do not count its leading 1.
+HISTORY_INIT = [1 << 15] + [(10 * (bin(history).count("1") - 1) + 4) * 65535
+                            // (10 * (history.bit_length() - 1) + 8)
+                            for history in range(1, 2 << HISTORY_BITS)]
+HISTORY_NEXT = [0, 0] + [extended if extended < (2 << HISTORY_BITS)
+                         else (extended & ((1 << HISTORY_BITS) - 1)) | (1 << HISTORY_BITS)
+                         for extended in range(2, 4 << HISTORY_BITS)]
 
 
 # ---- Classes ---- #
@@ -395,12 +392,7 @@ def _node_code(context_count, encoding, apm_rate, has_match, previous_byte_mixer
             return "weight_set[%d]" % j
     terms = ["%s * %s" % (weight(j), name) for j, name in enumerate(inputs)]
     terms.append("(%s << 8)" % weight(bias_index))
-    lines += ["dot = (%s) >> 16" % " + ".join(terms),
-              "if dot > 2047:",
-              "    dot = 2047",
-              "elif dot < -2047:",
-              "    dot = -2047",
-              "p_mix = squash[dot + 2048]"]
+    lines += mix_lines(terms)
     if apm_rate:
         # Two APMs (by node, and by previous byte and node), interpolating
         # between the 2 nearest buckets; final p = (2 mix + node + 5 byte) / 8.
@@ -412,13 +404,10 @@ def _node_code(context_count, encoding, apm_rate, has_match, previous_byte_mixer
                   " + apm_by_node[apm_node_index + 1] * apm_weight) >> 11",
                   "p_apm_byte = (apm_by_byte[apm_byte_index] * (128 - apm_weight)"
                   " + apm_by_byte[apm_byte_index + 1] * apm_weight) >> 11",
-                  "p_final = (2 * p_mix + p_apm_node + p_apm_byte * 5) >> 3",
-                  "if p_final < 1:",
-                  "    p_final = 1",
-                  "elif p_final > 4095:",
-                  "    p_final = 4095",
-                  # the bucket nearer to the input is the one that learns
-                  "apm_node_index += apm_weight >> 6",
+                  "p_final = (2 * p_mix + p_apm_node + p_apm_byte * 5) >> 3"]
+        lines += clamp_final_lines()
+        # the bucket nearer to the input is the one that learns
+        lines += ["apm_node_index += apm_weight >> 6",
                   "apm_byte_index += apm_weight >> 6",
                   "middle = low + ((high - low) >> 12) * p_final"]
     else:
@@ -542,7 +531,7 @@ def _match_start_lines():
             "    match_state_offset = 0"]
 
 
-def _match_update_lines(min_length, has_match_atom):
+def _match_update_lines(min_length):
     """Generated statements, run after each byte, that follow the current
     match or look for a new one.
 
@@ -550,7 +539,7 @@ def _match_update_lines(min_length, has_match_atom):
     position after their latest occurrence; a new match is measured
     backwards (up to 32 bytes) and then followed while it keeps predicting."""
     key_mask = (1 << (8 * min_length)) - 1
-    lines = ["if match_length:",
+    return ["if match_length:",
              "    if history[match_pointer] == byte:",
              "        match_length += 1",
              "        match_pointer += 1",
@@ -566,14 +555,6 @@ def _match_update_lines(min_length, has_match_atom):
              " == history[position - match_length]):",
              "            match_length += 1",
              "match_table[match_key] = position + 1"]
-    if has_match_atom:
-        lines += ["if match_length:",
-                  "    length_bucket = match_length if match_length < 16"
-                  " else 16 + min(15, match_length >> 4)",
-                  "    match_value = history[match_pointer] | (length_bucket << 8)",
-                  "else:",
-                  "    match_value = 65536"]
-    return lines
 
 
 def tree_kernel_source(codec, encoding, train=False):
@@ -584,12 +565,10 @@ def tree_kernel_source(codec, encoding, train=False):
     modes = codec.modes()
     context_count = len(contexts)
     has_word = any(kind == WORD for context in contexts for kind, _ in context)
-    match_atom_lengths = [arg for context in contexts for kind, arg in context if kind == MATCH]
-    has_match_atom = bool(match_atom_lengths)
-    has_match = bool(codec.match_min_length)
-    min_length = 0
-    if has_match_atom or has_match:
-        min_length = max(match_atom_lengths + [codec.match_min_length])
+    if any(kind == MATCH for context in contexts for kind, _ in context):
+        raise ValueError("MATCH atoms are not supported here; use match_min_length")
+    min_length = codec.match_min_length
+    has_match = bool(min_length)
     head = ("def kernel(start, end, history, tables, weights, stretch, squash, node_hashes, "
             "rate, count_increments, learning_rate, slot_mask, apm_by_node, apm_by_byte, "
             "child, codes, match_confidence, byte_weight_sets, history_maps, history_next, "
@@ -604,8 +583,6 @@ def tree_kernel_source(codec, encoding, train=False):
     else:
         lines.append("next_byte = chain(buf[pos:], repeat(255)).__next__")
     lines.append("word_hash, match_pointer, match_length, match_table, last_bytes = state")
-    if has_match_atom:
-        lines.append("match_value = 65536")
     lines.append("for position in range(start, end):")
 
     body = []
@@ -647,7 +624,7 @@ def tree_kernel_source(codec, encoding, train=False):
         # followed.
         body.append("match_table[last_bytes & %d] = position + 1" % ((1 << (8 * min_length)) - 1))
     elif min_length:
-        body += _match_update_lines(min_length, has_match_atom)
+        body += _match_update_lines(min_length)
     if has_word:
         body += word_update_lines()
     lines += ["    " + line for line in body]

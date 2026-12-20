@@ -57,6 +57,7 @@ Description:
 # ---- Imports ---- #
 
 from array import array
+from functools import lru_cache
 from itertools import chain, repeat
 
 from bitio import read_varint, write_varint
@@ -87,8 +88,6 @@ DEFAULT_COUNTER_RATE = (10, 15)
 MASK64 = (1 << 64) - 1
 HASH_MUL = 0x9E3779B97F4A7C15
 
-_LOGISTIC_TABLES = []  # [stretch, squash] once built
-
 
 # ---- Classes ---- #
 
@@ -113,7 +112,9 @@ class ContextMixCodec(Codec):
         write_varint(out, self.table_bits)
         write_varint(out, self.counter_limit)
         write_varint(out, self.learning_rate)
-        write_contexts(out, self.contexts)
+        write_varint(out, len(self.contexts))
+        for context in self.contexts:
+            write_context(out, context)
         write_varint(out, self.apm)
         for value in self.counter_rate:
             write_varint(out, value)
@@ -183,14 +184,8 @@ class ContextMixCodec(Codec):
 
 # ---- Functions ---- #
 
-def write_contexts(out, contexts):
-    """Write a context list: its length, then per context its atoms."""
-    write_varint(out, len(contexts))
-    for context in contexts:
-        write_context(out, context)
-
-
 def write_context(out, context):
+    """Write one context: its atom count, then (kind, arg) per atom."""
     write_varint(out, len(context))
     for kind, arg in context:
         write_varint(out, kind)
@@ -236,8 +231,8 @@ def squash_int(d):
 
 
 def build_squash_table():
-    """SQUASH[d + 2048] for d in [-2048, 2047], clamped to [1, 4095]."""
-    return [max(1, min(4095, squash_int(d))) for d in range(-2048, 2048)]
+    """SQUASH[d + 2048] for d in [-2048, 2047] (always in [1, 4095])."""
+    return [squash_int(d) for d in range(-2048, 2048)]
 
 
 def build_stretch_table():
@@ -254,11 +249,10 @@ def build_stretch_table():
     return table
 
 
+@lru_cache(maxsize=None)
 def logistic_tables():
     """Returns (stretch, squash), built once per process."""
-    if not _LOGISTIC_TABLES:
-        _LOGISTIC_TABLES.extend([build_stretch_table(), build_squash_table()])
-    return _LOGISTIC_TABLES[0], _LOGISTIC_TABLES[1]
+    return build_stretch_table(), build_squash_table()
 
 
 def clamp_line(name, low, high):
@@ -358,6 +352,25 @@ def _tick_code(arg):
             "v = drift + 8"]
 
 
+def mix_lines(terms):
+    """Generated statements that add the weighted inputs ``terms``, clamp
+    the sum to the stretch range and squash it into ``p_mix``."""
+    return ["dot = (%s) >> 16" % " + ".join(terms),
+            "if dot > 2047:",
+            "    dot = 2047",
+            "elif dot < -2047:",
+            "    dot = -2047",
+            "p_mix = squash[dot + 2048]"]
+
+
+def clamp_final_lines():
+    """Generated statements that keep ``p_final`` a valid 12-bit probability."""
+    return ["if p_final < 1:",
+            "    p_final = 1",
+            "elif p_final > 4095:",
+            "    p_final = 4095"]
+
+
 def range_coder_shift_lines(encoding):
     """Generated loop that shifts out the settled top bytes of the arithmetic
     coder's interval (BinaryEncoder.encode / BinaryDecoder.decode inlined)."""
@@ -382,13 +395,7 @@ def _bit_code(context_count, bit_index, encoding, apm):
         lines += ["slot%d = (context_hash%d + partial_hash) & slot_mask" % (k, k),
                   "counter%d = table%d[slot%d]" % (k, k, k),
                   "stretched%d = stretch[counter%d >> 10]" % (k, k)]
-    lines += ["dot = (%s) >> 16" % " + ".join("weight_set[%d] * stretched%d" % (k, k)
-                                              for k in contexts),
-              "if dot > 2047:",
-              "    dot = 2047",
-              "elif dot < -2047:",
-              "    dot = -2047",
-              "p_mix = squash[dot + 2048]"]
+    lines += mix_lines(["weight_set[%d] * stretched%d" % (k, k) for k in contexts])
     if apm:
         # Secondary estimation: refine p_mix by the APM row of (previous byte,
         # partial byte), interpolating between the 2 nearest buckets.
@@ -397,13 +404,10 @@ def _bit_code(context_count, bit_index, encoding, apm):
                   "apm_index = apm_base + partial * 33 + (apm_input >> 7)",
                   "p_apm = (apm_table[apm_index] * (128 - apm_weight)"
                   " + apm_table[apm_index + 1] * apm_weight) >> 11",
-                  "p_final = (p_mix + 3 * p_apm) >> 2",
-                  "if p_final < 1:",
-                  "    p_final = 1",
-                  "elif p_final > 4095:",
-                  "    p_final = 4095",
-                  # the bucket nearer to the input is the one that learns
-                  "apm_index += apm_weight >> 6",
+                  "p_final = (p_mix + 3 * p_apm) >> 2"]
+        lines += clamp_final_lines()
+        # the bucket nearer to the input is the one that learns
+        lines += ["apm_index += apm_weight >> 6",
                   "middle = low + ((high - low) >> 12) * p_final"]
     else:
         lines.append("middle = low + ((high - low) >> 12) * p_mix")

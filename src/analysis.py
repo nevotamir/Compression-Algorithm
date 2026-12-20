@@ -63,8 +63,7 @@ class Profile(object):
 
     def __init__(self, length):
         self.length = length
-        self.container = None   # "mat" or None
-        self.header_len = 0     # bytes before the payload
+        self.header_len = 0     # bytes before the payload (a .mat wrapper), 0 if none
         self.kind = "binary"    # text | image8 | jpeg | words | random | binary
         self.width = 0          # image width in bytes (image8)
         self.word_size = 0      # record size (words)
@@ -181,10 +180,7 @@ def _best_stride(buf):
 def analyze(data):
     """Profile of ``data``: container, kind of payload and its parameters."""
     profile = Profile(len(data))
-    offset = _mat_payload_offset(data)
-    if offset:
-        profile.container = "mat"
-        profile.header_len = offset
+    profile.header_len = _mat_payload_offset(data)
     payload = data[profile.header_len:]
     if not payload:
         return profile
@@ -284,11 +280,10 @@ def candidate_plans(profile):
                  [DeltaTransform(1, start)], name="generic-delta")]
 
 
-def choose_plan(data, profile=None, log=None):
+def choose_plan(data, log=None):
     """Pick the plan to use. With several candidates, compress a probe slice
     with each and keep the smallest."""
-    if profile is None:
-        profile = analyze(data)
+    profile = analyze(data)
     plans = candidate_plans(profile)
     if log:
         log("profile: %r" % profile)

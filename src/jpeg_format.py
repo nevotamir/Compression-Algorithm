@@ -20,7 +20,7 @@ Description:
     ``regenerated_tables`` rebuilds the Huffman tables an encoder with
     "optimized Huffman tables" made for a scan: they depend only on how often
     each symbol occurs in the scan, so a decoder that has the coefficients
-    does not need them stored (jpeg_codec.JpegCodec4).
+    does not need them stored (jpeg_codec.JpegCodec).
 
     ``pack_quant_tables`` / ``unpack_quant_tables`` write a quantization
     table that is one of the JPEG standard's two example tables scaled to a
@@ -211,7 +211,7 @@ def _read_huffman_tables(segment, huffman_tables, offset=0):
 
     A table whose 16 counts are all zero codes nothing, so no encoder writes
     one; here it stands for a table that was blanked out to be regenerated
-    (jpeg_codec.JpegCodec4) and takes the whole rest of the segment."""
+    (jpeg_codec.JpegCodec) and takes the whole rest of the segment."""
     pos = 0
     while pos < len(segment):
         if pos + 17 > len(segment):
