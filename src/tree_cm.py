@@ -65,9 +65,8 @@ PRIMER_INDEX = 15
 PRIMER_FAST = 16
 PRIMER_TAIL = 4096
 # Direct counters: slot = 16-bit probability << 8 | update count; the n-th
-# update moves the probability by 1/(n + 1.5) of the error, until the count
-# reaches the context's limit (then the rate stays fixed).
-COUNTER_RATE = [int(65536 / (n + 1.5)) for n in range(256)]
+# update moves the probability by 1/(n + counter_base / 10) of the error,
+# until the count reaches the context's limit (then the rate stays fixed).
 DIRECT, INDIRECT = range(2)  # context modes (2 bits each in `context_modes`)
 NODE_SETS = 256          # weight sets per match state (>= number of tree nodes)
 MATCH_STATES = 4         # no match / short / medium / long match
@@ -75,13 +74,14 @@ MATCH_BUCKETS = 64       # adaptive confidence per match length bucket
 
 # Indirect contexts keep the last HISTORY_BITS bits seen in the slot (with a
 # leading 1 as length marker); a per-context table maps each history to an
-# adaptive 16-bit probability, starting at (ones + 0.4) / (bits + 0.8)
+# adaptive 16-bit probability (each update moves it by 1/2^HISTORY_RATE of
+# the error), starting at (ones + 0.4) / (bits + 0.8)
 # (integer arithmetic, so every platform builds the same table).
 # HISTORY_NEXT[2 * history + bit] is the history after seeing `bit`: the bit
 # is appended and, once there are more than HISTORY_BITS bits, the oldest
 # one is dropped.
 HISTORY_BITS = 8
-HISTORY_RATE = 5
+HISTORY_RATE = 7
 # A history's ones and bits do not count its leading 1.
 HISTORY_INIT = [1 << 15] + [(10 * (bin(history).count("1") - 1) + 4) * 65535
                             // (10 * (history.bit_length() - 1) + 8)
@@ -98,7 +98,7 @@ class TreeContextMixCodec(Codec):
 
     def __init__(self, contexts, table_bits=22, counter_limits=30, learning_rate=6,
                  apm_rate=7, match_min_length=0, primer=0, previous_byte_mixer=0,
-                 context_modes=0, skip_threshold=0):
+                 context_modes=0, skip_threshold=0, counter_base=15):
         self.contexts = [tuple(tuple(atom) for atom in context) for context in contexts]
         self.table_bits = table_bits
         if isinstance(counter_limits, int):
@@ -113,6 +113,8 @@ class TreeContextMixCodec(Codec):
         self.context_modes = context_modes          # 2 bits per context: DIRECT / INDIRECT
         # no mixer update when the error is below skip_threshold / 4096
         self.skip_threshold = skip_threshold
+        # counter update rate offset, in tenths (see counter_rates)
+        self.counter_base = counter_base
 
     def modes(self):
         """DIRECT or INDIRECT for each context."""
@@ -125,7 +127,8 @@ class TreeContextMixCodec(Codec):
     def write_params(self, out):
         for value in (self.table_bits, self.learning_rate, self.apm_rate,
                       self.match_min_length, self.primer, self.previous_byte_mixer,
-                      self.context_modes, self.skip_threshold, len(self.contexts)):
+                      self.context_modes, self.skip_threshold, self.counter_base,
+                      len(self.contexts)):
             write_varint(out, value)
         for context, limit in zip(self.contexts, self.counter_limits):
             write_varint(out, limit)
@@ -134,11 +137,12 @@ class TreeContextMixCodec(Codec):
     @classmethod
     def read_params(cls, buf, pos):
         values = []
-        for _ in range(9):
+        for _ in range(10):
             value, pos = read_varint(buf, pos)
             values.append(value)
         (table_bits, learning_rate, apm_rate, match_min_length, primer,
-         previous_byte_mixer, context_modes, skip_threshold, context_count) = values
+         previous_byte_mixer, context_modes, skip_threshold, counter_base,
+         context_count) = values
         contexts = []
         counter_limits = []
         for _ in range(context_count):
@@ -148,8 +152,14 @@ class TreeContextMixCodec(Codec):
             contexts.append(context)
         codec = cls(contexts, table_bits, counter_limits, learning_rate, apm_rate,
                     match_min_length, primer, previous_byte_mixer, context_modes,
-                    skip_threshold)
+                    skip_threshold, counter_base)
         return codec, pos
+
+    def counter_rates(self):
+        """rate[n]: the n-th update of a direct counter moves it by
+        rate[n] / 65536 of the error, i.e. 1 / (n + counter_base / 10).
+        Integer arithmetic, so every platform builds the same table."""
+        return [655360 // (10 * n + self.counter_base) for n in range(256)]
 
     def describe(self):
         return "tree[%s match=%d primer=%d]" % (describe_contexts(self.contexts),
@@ -210,8 +220,8 @@ class TreeContextMixCodec(Codec):
         # Carried between kernel calls (primer, then data): word hash, match
         # pointer, match length, match table, last 8 bytes.
         state = [0, 0, 0, {}, 0]
-        shared_args = (history, tables, weights, stretch, squash, node_hashes, COUNTER_RATE,
-                       count_increments, self.learning_rate, slot_mask, apm_by_node,
+        shared_args = (history, tables, weights, stretch, squash, node_hashes,
+                       self.counter_rates(), count_increments, self.learning_rate, slot_mask, apm_by_node,
                        apm_by_byte, child, codes, match_confidence, byte_weight_sets,
                        history_maps, HISTORY_NEXT, state)
         encode_kernel = None
