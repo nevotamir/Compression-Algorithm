@@ -42,7 +42,7 @@ def tree_text_plan(primer):
                                      [(ORDER, 4)], [(WORD, 0)]],
                                     learning_rate=5, apm_rate=0, match_min_length=5,
                                     primer=primer, previous_byte_mixer=1, context_modes=modes,
-                                    skip_threshold=60),
+                                    skip_threshold=60, counter_base=12),
                 name="text-tree")
 
 
@@ -72,7 +72,7 @@ def tree_tick_plan(period):
                                      [(POS, 2), (TICK, period | (32 << 6) | (1 << 12)),
                                       (BYTE, 1)]],
                                     counter_limits=60, learning_rate=6, apm_rate=7,
-                                    previous_byte_mixer=1),
+                                    previous_byte_mixer=1, counter_base=20),
                 name="words-tick")
 
 
@@ -81,12 +81,13 @@ def image_plan(width):
     # two pixels, the coarse gradient predictor W+N-NW, the coarse linear
     # extrapolations from the left and from above (2W-WW, 2N-NN) and the one
     # along the diagonal (2NW-NWNW); slow-settling counters (limit 63,
-    # rate 1/(n + 2)) and an order-1 APM.
+    # rate 1/(n + 2)), a slower mixer (learning rate 4) and an order-1 APM.
     return Plan(ContextMixCodec([[(QBYTE, 8 + 2), (QBYTE, width * 8 + 2)], [(ORDER, 2)],
                                  [(GRADQ, width * 8 + 2)],
                                  [(EXTRAP, 8 + 3), (EXTRAP, width * 8 + 3)],
                                  [(EXTRAP, (width + 1) * 8 + 3)]],
-                                counter_limit=63, apm=APM_ORDER1_FAST, counter_rate=(10, 20)),
+                                counter_limit=63, apm=APM_ORDER1_FAST, counter_rate=(10, 20),
+                                learning_rate=4),
                 name="image")
 
 

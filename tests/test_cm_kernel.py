@@ -120,6 +120,7 @@ def reference_run(codec, history, n, encoder, decoder):
     slot_mask = (1 << codec.table_bits) - 1
     tables = [[2048 << 10] * (slot_mask + 1) for _ in range(context_count)]
     weights = [[(1 << 16) * 3 // 10] * context_count for _ in range(256)]
+    shared_sets = [[0] * context_count for _ in range(8)]  # one per bit position
     slope, base = codec.counter_rate
     rate = [65536 * 10 // (slope * count + base) for count in range(64)]
     stretch, squash = logistic_tables()
@@ -139,11 +140,12 @@ def reference_run(codec, history, n, encoder, decoder):
         partial = 1  # bits of the byte coded so far, after a leading 1
         for bit_index in range(7, -1, -1):
             weight_set = weights[partial]
+            shared_set = shared_sets[bit_index]
             dot = 0
             for k in range(context_count):
                 slots[k] = (hashes[k] + partial * 0x9E3779B1) & slot_mask
                 stretched[k] = stretch[tables[k][slots[k]] >> 10]
-                dot += weight_set[k] * stretched[k]
+                dot += (weight_set[k] + shared_set[k]) * stretched[k]
             dot = max(-2047, min(2047, dot >> 16))
             p_mix = squash[dot + 2048]
             p_final = p_mix
@@ -164,7 +166,9 @@ def reference_run(codec, history, n, encoder, decoder):
                 row[nearest] += (target - row[nearest]) >> apm_rate
             error = ((bit << 12) - p_mix) * codec.learning_rate
             for k in range(context_count):
-                weight_set[k] += (stretched[k] * error) >> 14
+                step = (stretched[k] * error) >> 14
+                weight_set[k] += step
+                shared_set[k] += step
                 slot_value = tables[k][slots[k]]
                 count, probability = slot_value & 63, slot_value >> 6
                 probability += (((65535 if bit else 0) - probability) * rate[count]) >> 16

@@ -50,6 +50,8 @@ COUNT_LIMIT = 127
 RATE = [int(65536 / (n + 1.6)) for n in range(COUNT_LIMIT + 1)]
 MIXER_LEARNING_RATE = 6
 INITIAL_WEIGHT = (1 << 16) * 3 // 10
+# Shared weights per decision group: 4 for each of code2, code3, code4.
+SHARED_SET_SIZE = 12
 
 # Interior coefficients (row >= 1, col >= 1): (zigzag index, natural index).
 INTERIOR = tuple((k, ZIGZAG[k]) for k in range(1, 64)
@@ -135,6 +137,15 @@ class BitCoder(object):
         # the coder with tables of their own size
         self.counters = [32768 << 7] * table_size
         self.weights = [INITIAL_WEIGHT] * (weight_sets * 3)
+        # Each kind of decision (a WEIGHT_OFFSETS group) also has one shared
+        # weight set per input count, added to the selected set: it learns
+        # what holds for the whole group, so rarely used sets start well.
+        starts = sorted(set(WEIGHT_OFFSETS.values()) | {0})
+        self.shared_index = []
+        for index in range(weight_sets * 3):
+            group = sum(1 for start in starts if start <= index) - 1
+            self.shared_index.append(weight_sets * 3 + group * SHARED_SET_SIZE)
+        self.weights += [0] * (len(starts) * SHARED_SET_SIZE)
         self.stretch, self.squash = logistic_tables()
         self.decoding = decoder is not None
         self.encode_bit = encoder.encode if encoder is not None else None
@@ -168,12 +179,13 @@ class BitCoder(object):
         counters = self.counters
         weights = self.weights
         stretch = self.stretch
+        shared = self.shared_index[weight_index]
         counter0 = counters[index0]
         counter1 = counters[index1]
         stretched0 = stretch[counter0 >> 11]
         stretched1 = stretch[counter1 >> 11]
-        dot = (weights[weight_index] * stretched0
-               + weights[weight_index + 1] * stretched1) >> 16
+        dot = ((weights[weight_index] + weights[shared]) * stretched0
+               + (weights[weight_index + 1] + weights[shared + 1]) * stretched1) >> 16
         if dot > 2047:
             dot = 2047
         elif dot < -2047:
@@ -186,6 +198,8 @@ class BitCoder(object):
         error = ((bit << 12) - p_mix) * MIXER_LEARNING_RATE
         weights[weight_index] += (stretched0 * error) >> 14
         weights[weight_index + 1] += (stretched1 * error) >> 14
+        weights[shared] += (stretched0 * error) >> 15
+        weights[shared + 1] += (stretched1 * error) >> 15
         if bit:
             count = counter0 & 127
             probability = counter0 >> 7
@@ -213,12 +227,13 @@ class BitCoder(object):
         counter0 = counters[index0]
         counter1 = counters[index1]
         counter2 = counters[index2]
+        shared = self.shared_index[weight_index] + 4
         stretched0 = stretch[counter0 >> 11]
         stretched1 = stretch[counter1 >> 11]
         stretched2 = stretch[counter2 >> 11]
-        dot = (weights[weight_index] * stretched0
-               + weights[weight_index + 1] * stretched1
-               + weights[weight_index + 2] * stretched2) >> 16
+        dot = ((weights[weight_index] + weights[shared]) * stretched0
+               + (weights[weight_index + 1] + weights[shared + 1]) * stretched1
+               + (weights[weight_index + 2] + weights[shared + 2]) * stretched2) >> 16
         if dot > 2047:
             dot = 2047
         elif dot < -2047:
@@ -232,6 +247,9 @@ class BitCoder(object):
         weights[weight_index] += (stretched0 * error) >> 14
         weights[weight_index + 1] += (stretched1 * error) >> 14
         weights[weight_index + 2] += (stretched2 * error) >> 14
+        weights[shared] += (stretched0 * error) >> 15
+        weights[shared + 1] += (stretched1 * error) >> 15
+        weights[shared + 2] += (stretched2 * error) >> 15
         if bit:
             count = counter0 & 127
             probability = counter0 >> 7
@@ -268,14 +286,15 @@ class BitCoder(object):
         counter1 = counters[index1]
         counter2 = counters[index2]
         counter3 = counters[index3]
+        shared = self.shared_index[weight_index] + 8
         stretched0 = stretch[counter0 >> 11]
         stretched1 = stretch[counter1 >> 11]
         stretched2 = stretch[counter2 >> 11]
         stretched3 = stretch[counter3 >> 11]
-        dot = (weights[weight_index] * stretched0
-               + weights[weight_index + 1] * stretched1
-               + weights[weight_index + 2] * stretched2
-               + weights[weight_index + 3] * stretched3) >> 16
+        dot = ((weights[weight_index] + weights[shared]) * stretched0
+               + (weights[weight_index + 1] + weights[shared + 1]) * stretched1
+               + (weights[weight_index + 2] + weights[shared + 2]) * stretched2
+               + (weights[weight_index + 3] + weights[shared + 3]) * stretched3) >> 16
         if dot > 2047:
             dot = 2047
         elif dot < -2047:
@@ -290,6 +309,10 @@ class BitCoder(object):
         weights[weight_index + 1] += (stretched1 * error) >> 14
         weights[weight_index + 2] += (stretched2 * error) >> 14
         weights[weight_index + 3] += (stretched3 * error) >> 14
+        weights[shared] += (stretched0 * error) >> 15
+        weights[shared + 1] += (stretched1 * error) >> 15
+        weights[shared + 2] += (stretched2 * error) >> 15
+        weights[shared + 3] += (stretched3 * error) >> 15
         for index, counter in ((index0, counter0), (index1, counter1), (index2, counter2),
                                (index3, counter3)):
             count = counter & 127

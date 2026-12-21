@@ -13,7 +13,8 @@ Description:
          (`counter_rate`), because image data wants slower-settling counters
          than the default.
       2. A *mixer* combines all those probabilities in the logistic domain with
-         learned weights (one weight set per partial-byte state).
+         learned weights: the set of the partial-byte state plus a set shared
+         by every state at the same bit position.
       3. Optional APM (adaptive probability map, also called SSE): a table
          indexed by the partial byte (and optionally the previous byte) and by
          the mixed probability's bucket maps it to a corrected probability,
@@ -163,7 +164,10 @@ class ContextMixCodec(Codec):
         stretch, squash = logistic_tables()
         # Each slot: 16-bit probability << 6 | 6-bit update count.
         tables = [array('i', [2048 << 10]) * (slot_mask + 1) for _ in range(context_count)]
-        weights = [[(1 << 16) * 3 // 10] * context_count for _ in range(256)]
+        # One weight set per partial byte, plus one per bit position (added
+        # to it: what holds for every partial byte at that bit).
+        weights = ([[(1 << 16) * 3 // 10] * context_count for _ in range(256)]
+                   + [[0] * context_count for _ in range(8)])
         apm_table = None
         if self.apm:
             apm_table = apm_rows(squash, 256 * 256 if self.apm >> 4 else 256)
@@ -387,12 +391,14 @@ def _bit_code(context_count, bit_index, encoding, apm):
     weight."""
     contexts = range(context_count)
     lines = ["weight_set = weights[partial]",
+             "shared_set = weights[%d]" % (256 + bit_index),
              "partial_hash = partial_hashes[partial]"]
     for k in contexts:
         lines += ["slot%d = (context_hash%d + partial_hash) & slot_mask" % (k, k),
                   "counter%d = table%d[slot%d]" % (k, k, k),
                   "stretched%d = stretch[counter%d >> 10]" % (k, k)]
-    lines += mix_lines(["weight_set[%d] * stretched%d" % (k, k) for k in contexts])
+    lines += mix_lines(["(weight_set[%d] + shared_set[%d]) * stretched%d" % (k, k, k)
+                        for k in contexts])
     if apm:
         # Secondary estimation: refine p_mix by the APM row of (previous byte,
         # partial byte), interpolating between the 2 nearest buckets.
@@ -419,7 +425,9 @@ def _bit_code(context_count, bit_index, encoding, apm):
             out.append("apm_table[apm_index] += (%d - apm_table[apm_index]) >> %d"
                        % (target, rate))
         for k in contexts:
-            out.append("weight_set[%d] += (stretched%d * error) >> 14" % (k, k))
+            out += ["step = (stretched%d * error) >> 14" % k,
+                    "weight_set[%d] += step" % k,
+                    "shared_set[%d] += step" % k]
         for k in contexts:
             probability = "(counter%d >> 6)" % k
             delta = ("(65535 - %s)" % probability) if bit else ("-%s" % probability)
