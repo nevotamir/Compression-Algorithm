@@ -196,7 +196,5 @@ class Samples(unittest.TestCase):
             self.assertLess(len(encoded), len(data), name)
 
 
-# ---- Functions ---- #
-
 if __name__ == "__main__":
     unittest.main()

@@ -15,9 +15,6 @@ from bitio import read_varint, write_varint
 from codec_base import Transform
 
 
-# ---- Constants ---- #
-
-
 # ---- Classes ---- #
 
 class DeltaTransform(Transform):
@@ -103,6 +100,3 @@ class LaneSplitTransform(Transform):
         width, pos = read_varint(buf, pos)
         start, pos = read_varint(buf, pos)
         return cls(width, start), pos
-
-
-# ---- Functions ---- #

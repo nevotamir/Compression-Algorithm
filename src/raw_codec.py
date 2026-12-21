@@ -11,9 +11,6 @@ Description:
 from codec_base import Codec
 
 
-# ---- Constants ---- #
-
-
 # ---- Classes ---- #
 
 class RawCodec(Codec):
@@ -34,6 +31,3 @@ class RawCodec(Codec):
 
     def describe(self):
         return "raw"
-
-
-# ---- Functions ---- #

@@ -25,12 +25,6 @@ from mat_template import HEADER_LEN, find_diffs  # noqa: E402
 from presets import PRESET_BLOBS  # noqa: E402
 
 
-# ---- Constants ---- #
-
-
-# ---- Classes ---- #
-
-
 # ---- Functions ---- #
 
 def encode(data, log=None):

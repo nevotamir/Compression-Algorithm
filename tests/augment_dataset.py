@@ -65,9 +65,6 @@ TIMESTAMPS = (b"Mon Jan  2 03:04:05 2023", b"Tue Feb 29 23:59:59 2028",
               b"Sun Dec 11 18:34:55 2022", b"Wed Dec 17 11:20:00 2026")
 
 
-# ---- Classes ---- #
-
-
 # ---- Functions ---- #
 
 def load_samples(data_dir):

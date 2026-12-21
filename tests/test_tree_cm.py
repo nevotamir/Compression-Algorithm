@@ -116,7 +116,5 @@ class HuffmanTree(unittest.TestCase):
             self.assertEqual(~node, symbol)
 
 
-# ---- Functions ---- #
-
 if __name__ == "__main__":
     unittest.main()

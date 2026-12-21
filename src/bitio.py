@@ -8,14 +8,6 @@ Description:
     on all bytes except the last), so small values take a single byte.
 """
 
-# ---- Imports ---- #
-
-
-# ---- Constants ---- #
-
-
-# ---- Classes ---- #
-
 
 # ---- Functions ---- #
 

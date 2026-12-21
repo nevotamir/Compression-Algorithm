@@ -45,9 +45,6 @@ _TAIL = (b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01IM\x0e\x00\x00\x008\x00\x01\x
 _LENGTH_FIELDS = ((132, 56), (164, 0), (188, 0))
 
 
-# ---- Classes ---- #
-
-
 # ---- Functions ---- #
 
 def template(body_len):

@@ -12,10 +12,7 @@ Description:
     MediaWiki / XML markup of Wikipedia dumps. The analyzer only selects it
     when it helps (text files). The text below was written for this project:
     made-up articles in Wikipedia style, not taken from any sample file.
-    PRIMERS is part of the format: append new primers, never edit old ones.
 """
-
-# ---- Imports ---- #
 
 
 # ---- Constants ---- #
@@ -1079,9 +1076,3 @@ The church is dedicated to [[Saint Columba]], the [[Irish people|Irish]] [[missi
 """.encode("utf-8")
 
 PRIMERS = [b"", WIKI_TEXT, WIKI_MORE + WIKI_TEXT, WIKI_PAGES + WIKI_MORE + WIKI_TEXT]
-
-
-# ---- Classes ---- #
-
-
-# ---- Functions ---- #

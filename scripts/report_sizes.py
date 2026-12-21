@@ -27,9 +27,6 @@ from encode import encode  # noqa: E402
 DEFAULT_FILES = [os.path.join(ROOT, "data", "Samp%d.bin" % i) for i in range(1, 5)]
 
 
-# ---- Classes ---- #
-
-
 # ---- Functions ---- #
 
 def main(argv):

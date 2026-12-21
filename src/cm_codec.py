@@ -67,8 +67,7 @@ from rangecoder import BinaryDecoder, BinaryEncoder
 
 # ---- Constants ---- #
 
-# Context atom kinds (stored in the header, so never renumber them; 4 and 5
-# belonged to atoms that are no longer used).
+# Context atom kinds, as stored in the header.
 ORDER, BYTE, POS, WORD = range(4)
 MATCH, QBYTE, MEAN, TICK, EXTRAP, GRADQ = range(6, 12)
 ATOM_NAMES = {ORDER: "ORDER", BYTE: "BYTE", POS: "POS", WORD: "WORD", MATCH: "MATCH",
@@ -329,9 +328,7 @@ def _tick_code(arg):
     small r (|r| <= 8) the atom is the drift sum(r) / sum(m), in 1/8 units,
     clamped to -8..8.
 
-    arg = P | K << 6 | 1 << 12 (P < 64, K < 64). The 1 << 12 bit marks this
-    variant and is kept so stored plans stay the same; other values of the
-    top bits were experiments and are not supported."""
+    arg = P | K << 6 | 1 << 12 (P < 64, K < 64); the top bits must be 1."""
     period, count, variant = arg & 63, (arg >> 6) & 63, arg >> 12
     if variant != 1:
         raise ValueError("unsupported TICK variant %d" % variant)

@@ -48,9 +48,6 @@ for _name, _size in _TABLE_SIZES:
     TABLE_SIZE += _size
 
 
-# ---- Classes ---- #
-
-
 # ---- Functions ---- #
 
 def new_coder(encoder=None, decoder=None):

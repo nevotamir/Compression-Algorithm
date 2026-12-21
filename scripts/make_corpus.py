@@ -87,9 +87,6 @@ WORDS = ("the of and to in a is that for it as was with be by on not he I this a
          "Shannon Huffman arithmetic context mixing dictionary history university course").split()
 
 
-# ---- Classes ---- #
-
-
 # ---- Functions ---- #
 
 def _rng(name):

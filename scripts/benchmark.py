@@ -80,9 +80,6 @@ print(json.dumps({"seconds": seconds}))
 """
 
 
-# ---- Classes ---- #
-
-
 # ---- Functions ---- #
 
 def collect(paths, name_filter, max_size, samples):

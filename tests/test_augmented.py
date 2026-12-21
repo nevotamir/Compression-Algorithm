@@ -61,7 +61,5 @@ class AugmentedQuick(unittest.TestCase):
                          [(name, data) for name, _, data in second])
 
 
-# ---- Functions ---- #
-
 if __name__ == "__main__":
     unittest.main()

@@ -15,11 +15,6 @@ Description:
     (cm_codec and tree_cm copy these steps into their generated kernels).
 """
 
-# ---- Imports ---- #
-
-
-# ---- Constants ---- #
-
 
 # ---- Classes ---- #
 
@@ -96,6 +91,3 @@ class BinaryDecoder(object):
         self.low = low
         self.high = high
         return bit
-
-
-# ---- Functions ---- #
